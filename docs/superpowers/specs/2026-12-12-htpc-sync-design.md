@@ -103,7 +103,7 @@ rsync -an --delete --out-format='%i %n' --protect-args \
 ```
 
 - `-a` archive mode, `-n` dry run.
-- `--delete` makes rsync report remote items that are absent locally.
+- `--delete` makes rsync report remote items that are absent locally. It is present only so the dry-run emits `*deleting` lines; the scan is always run with `-n` (`-an` includes it) and never modifies either tree. Real deletion happens only in §8.2, after selection and confirmation.
 - `--out-format='%i %n'` yields the itemized change code and the path.
 - `--protect-args` avoids remote-shell interpretation of paths. It requires rsync 3.0+.
 - Each normalized exclude becomes one anchored rule `/<path>`; the same rules are passed to rsync, which applies them to both the sending and receiving sides. Because `--delete` does not delete excluded items by default, excluded folders are absent from both lists and are protected from deletion.
@@ -233,7 +233,7 @@ Unit tests (pytest):
 - Path validation: rejects `..`, absolute paths, `.`, empty, NUL, newline; accepts spaces and Unicode; rejects the root.
 - Exclude paths: normalize `./` and trailing `/`; reject absolute, `..`, empty, NUL, newline; dedupe and drop nested duplicates; escape rsync metacharacters; detect a selected path that is an ancestor of an exclusion.
 - Host-spec parsing: `user@host:/abs`, `host:/abs`, `[::1]:/path`, `user@[::1]:/path`, `user@host:~/x`, `user@host:~`; rejects a missing colon, empty host, or relative path.
-- Command construction with a fake runner: ssh options, control path, quoting, batching, `--` guards, dry-run formatting, copy working directory, `--relative` source prefix.
+- Command construction with a fake runner: ssh options, control path, quoting, batching, `--` guards, dry-run formatting, copy working directory, `--relative` source prefix, and the invariant that the scan argv always contains both `-n` and `--delete`.
 
 Integration tests (no network, skipped when `rsync` is missing):
 
