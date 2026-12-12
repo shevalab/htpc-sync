@@ -35,6 +35,24 @@ def test_parse_host_spec_rejects_bad_input(text):
 
 
 @pytest.mark.parametrize(
+    "text",
+    [
+        "us er@host:/path",
+        " user@host:/path",
+        "user\tname@host:/path",
+        "user\n@host:/path",
+        "user@ho st:/path",
+        "user@\thost:/path",
+        "user@host\n:/path",
+        "user:pass@host:/path",
+    ],
+)
+def test_parse_host_spec_rejects_unsafe_characters(text):
+    with pytest.raises(ValidationError):
+        parse_host_spec(text)
+
+
+@pytest.mark.parametrize(
     "path,expected",
     [
         ("a/b", "a/b"),

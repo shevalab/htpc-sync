@@ -10,6 +10,13 @@ class ValidationError(ValueError):
     pass
 
 
+def _reject_unsafe_hostspec_value(name: str, value: str) -> None:
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ValidationError(
+            f"{name} contains whitespace or control characters: {value!r}"
+        )
+
+
 def parse_host_spec(text: str) -> HostSpec:
     if not text:
         raise ValidationError("host spec is empty")
@@ -20,6 +27,9 @@ def parse_host_spec(text: str) -> HostSpec:
         user, rest = rest.rsplit("@", 1)
         if not user:
             raise ValidationError("user before '@' is empty")
+        _reject_unsafe_hostspec_value("user", user)
+        if ":" in user:
+            raise ValidationError(f"user contains ':': {user!r}")
 
     if rest.startswith("["):
         end = rest.find("]:")
@@ -36,6 +46,7 @@ def parse_host_spec(text: str) -> HostSpec:
 
     if not host:
         raise ValidationError("host is empty")
+    _reject_unsafe_hostspec_value("host", host)
     if not path:
         raise ValidationError("remote path is empty")
     if not (path.startswith("/") or path == "~" or path.startswith("~/")):
