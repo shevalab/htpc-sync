@@ -1,7 +1,7 @@
 # htpc-sync — manual presence-based folder sync over SSH
 
 - Date: 2026-12-12
-- Status: design approved; awaiting spec review
+- Status: design and spec approved
 - Target use: keeping a media/HTPC folder in sync, where files are effectively immutable and only presence matters
 
 ## 1. Purpose
