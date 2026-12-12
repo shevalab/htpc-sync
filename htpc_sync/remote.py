@@ -152,5 +152,9 @@ def close_master(
     ssh: SshOptions, target: str, runner
 ) -> None:
     argv = ssh.master_exit_argv(target)
-    if argv is not None:
+    if argv is None:
+        return
+    try:
         runner.run(argv)
+    except OSError:
+        pass
