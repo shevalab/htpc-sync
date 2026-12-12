@@ -2,11 +2,20 @@
 import os
 import shlex
 
+import pytest
+
+from htpc_sync.model import HostSpec
 from htpc_sync.remote import (
     CommandResult,
+    RemoteError,
     SshOptions,
     SubprocessRunner,
+    close_master,
+    create_remote_root,
+    expand_remote_root,
     make_control_dir,
+    remote_root_exists,
+    rsync_destination,
 )
 
 
@@ -82,3 +91,94 @@ def test_subprocess_runner_captures_output():
         ["sh", "-c", "printf out; printf err >&2; exit 3"]
     )
     assert result == CommandResult(3, b"out", b"err")
+
+
+class FakeRunner:
+    def __init__(self, results):
+        self.results = list(results)
+        self.calls = []
+
+    def run(self, argv, cwd=None, capture=True, env=None):
+        self.calls.append((argv, cwd, capture, env))
+        return self.results.pop(0)
+
+
+def _spec(path="~/media", user="vadim"):
+    return HostSpec("htpc", user, path)
+
+
+def test_rsync_destination_includes_user_and_path():
+    assert (
+        rsync_destination(HostSpec("htpc", "vadim", "/srv/media"))
+        == "vadim@htpc:/srv/media"
+    )
+
+
+def test_expand_remote_root_queries_home_once():
+    runner = FakeRunner([CommandResult(0, b"/home/vadim\n")])
+    result = expand_remote_root(_spec("~/media"), SshOptions(), runner)
+    assert result.remote_path == "/home/vadim/media"
+    assert len(runner.calls) == 1
+    assert runner.calls[0][0][-1] == 'printf %s "$HOME"'
+
+
+def test_expand_remote_root_accepts_bare_tilde():
+    runner = FakeRunner([CommandResult(0, b"/home/vadim\n")])
+    assert expand_remote_root(_spec("~"), SshOptions(), runner).remote_path == (
+        "/home/vadim"
+    )
+
+
+def test_expand_remote_root_leaves_absolute_path_untouched():
+    runner = FakeRunner([])
+    result = expand_remote_root(_spec("/srv/media"), SshOptions(), runner)
+    assert result.remote_path == "/srv/media"
+    assert runner.calls == []
+
+
+def test_expand_remote_root_rejects_non_absolute_home():
+    runner = FakeRunner([CommandResult(0, b"relative")])
+    with pytest.raises(RemoteError):
+        expand_remote_root(_spec("~"), SshOptions(), runner)
+
+
+def test_remote_root_exists_uses_test_d_and_quotes_path():
+    runner = FakeRunner([CommandResult(0)])
+    assert remote_root_exists(_spec("/srv/my media"), SshOptions(), runner) is True
+    assert runner.calls[0][0][-1] == "test -d -- '/srv/my media'"
+
+
+def test_remote_root_missing_returns_false():
+    runner = FakeRunner([CommandResult(1)])
+    assert remote_root_exists(_spec("/srv/x"), SshOptions(), runner) is False
+
+
+def test_remote_root_other_error_raises():
+    runner = FakeRunner([CommandResult(255, b"", b"Permission denied")])
+    with pytest.raises(RemoteError, match="Permission denied"):
+        remote_root_exists(_spec("/srv/x"), SshOptions(), runner)
+
+
+def test_create_remote_root_uses_mkdir_p():
+    runner = FakeRunner([CommandResult(0)])
+    create_remote_root(_spec("/srv/new"), SshOptions(), runner)
+    assert runner.calls[0][0][-1] == "mkdir -p -- /srv/new"
+
+
+def test_create_remote_root_failure_raises():
+    runner = FakeRunner([CommandResult(1, b"", b"read-only fs")])
+    with pytest.raises(RemoteError, match="read-only fs"):
+        create_remote_root(_spec("/srv/new"), SshOptions(), runner)
+
+
+def test_close_master_runs_exit_when_multiplexed():
+    ssh = SshOptions(control_path="/tmp/control")
+    runner = FakeRunner([CommandResult(0)])
+    close_master(ssh, "vadim@htpc", runner)
+    assert runner.calls[0][0] == ssh.master_exit_argv("vadim@htpc")
+
+
+def test_close_master_is_noop_without_control_path():
+    runner = FakeRunner([])
+    close_master(SshOptions(), "htpc", runner)
+    assert runner.calls == []

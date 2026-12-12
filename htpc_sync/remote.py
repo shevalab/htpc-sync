@@ -5,7 +5,7 @@ import os
 import shlex
 import subprocess
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import List, Mapping, Optional, Sequence
 
 from .model import HostSpec
@@ -86,3 +86,71 @@ def make_control_dir() -> str:
     path = tempfile.mkdtemp(prefix="htpc-sync-")
     os.chmod(path, 0o700)
     return path
+
+
+class RemoteError(RuntimeError):
+    pass
+
+
+def _decode(data: bytes) -> str:
+    return data.decode("utf-8", "surrogateescape")
+
+
+def rsync_destination(spec: HostSpec) -> str:
+    return f"{spec.target}:{spec.remote_path}"
+
+
+def expand_remote_root(
+    spec: HostSpec, ssh: SshOptions, runner
+) -> HostSpec:
+    if spec.remote_path != "~" and not spec.remote_path.startswith("~/"):
+        return spec
+
+    result = runner.run(ssh.ssh_argv(spec.target, 'printf %s "$HOME"'))
+    if result.returncode != 0:
+        raise RemoteError(
+            "could not resolve the remote home directory: "
+            + _decode(result.stderr).strip()
+        )
+    home = _decode(result.stdout).strip()
+    if not home.startswith("/"):
+        raise RemoteError(
+            f"remote home directory is not absolute: {home!r}"
+        )
+    suffix = spec.remote_path[1:]
+    return replace(spec, remote_path=home + suffix)
+
+
+def remote_root_exists(
+    spec: HostSpec, ssh: SshOptions, runner
+) -> bool:
+    command = shlex.join(["test", "-d", "--", spec.remote_path])
+    result = runner.run(ssh.ssh_argv(spec.target, command))
+    if result.returncode == 0:
+        return True
+    if result.returncode == 1:
+        return False
+    raise RemoteError(
+        f"could not check remote root {spec.remote_path!r}: "
+        + _decode(result.stderr).strip()
+    )
+
+
+def create_remote_root(
+    spec: HostSpec, ssh: SshOptions, runner
+) -> None:
+    command = shlex.join(["mkdir", "-p", "--", spec.remote_path])
+    result = runner.run(ssh.ssh_argv(spec.target, command))
+    if result.returncode != 0:
+        raise RemoteError(
+            f"could not create remote root {spec.remote_path!r}: "
+            + _decode(result.stderr).strip()
+        )
+
+
+def close_master(
+    ssh: SshOptions, target: str, runner
+) -> None:
+    argv = ssh.master_exit_argv(target)
+    if argv is not None:
+        runner.run(argv)
