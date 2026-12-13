@@ -56,11 +56,11 @@ be written in brackets, for example `user@[::1]:/srv/media`.
 Examples:
 
 ```bash
-htpc-sync vadim@htpc:/srv/media /mnt/media
-htpc-sync -p 2222 -i ~/.ssh/htpc vadim@htpc:~/media /mnt/media
-htpc-sync -n vadim@htpc:/srv/media /mnt/media
+htpc-sync user@htpc:/srv/media /mnt/media
+htpc-sync -p 2222 -i ~/.ssh/htpc user@htpc:~/media /mnt/media
+htpc-sync -n user@htpc:/srv/media /mnt/media
 htpc-sync --exclude .git --exclude private/tmp \
-  vadim@htpc:/srv/media /mnt/media
+  user@htpc:/srv/media /mnt/media
 ```
 
 ## A session
