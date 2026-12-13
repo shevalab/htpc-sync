@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from typing import Dict, Iterable, List, Optional, Sequence
+from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from .model import Differences, Entry, HostSpec
 from .remote import SshOptions, rsync_destination
@@ -31,6 +31,7 @@ def build_scan_argv(
         "--delete",
         "--out-format=%i %n",
         "--protect-args",
+        "--8-bit-output",
     ]
     argv += [f"--exclude={rule}" for rule in exclude_rules]
     argv += [
@@ -52,15 +53,49 @@ def _mark_ancestors(entries: Dict[str, Entry]) -> None:
             entries[path] = Entry(path=path, kind="dir")
 
 
+_IGNORED_OUTPUT_PREFIXES = (
+    "sent ",
+    "total size is ",
+    "total: ",
+    "Number of ",
+    "Literal data",
+    "Matched data",
+    "File list ",
+    "Total bytes ",
+    "skipping ",
+)
+
+
+def _looks_itemized(code: str) -> bool:
+    if code.startswith("*deleting"):
+        return True
+    return (
+        len(code) == 11
+        and code[0] in "<>ch."
+        and code[1] in "fdLDS"
+    )
+
+
 def parse_itemized(lines: Iterable[str]) -> Differences:
     remote: Dict[str, Entry] = {}
     local: Dict[str, Entry] = {}
+    unexpected: List[str] = []
 
     for raw in lines:
         line = raw.rstrip("\r\n")
-        if len(line) < 13 or line[11] != " ":
+        if not line:
+            continue
+        if len(line) < 12 or line[11] != " ":
+            if line.startswith(_IGNORED_OUTPUT_PREFIXES):
+                continue
+            unexpected.append(line)
             continue
         code = line[:11]
+        if not _looks_itemized(code):
+            if line.startswith(_IGNORED_OUTPUT_PREFIXES):
+                continue
+            unexpected.append(line)
+            continue
         raw_path = line[12:]
         is_deletion = code.startswith("*deleting")
         if not is_deletion and code[2:11] != "+++++++++":
@@ -81,6 +116,10 @@ def parse_itemized(lines: Iterable[str]) -> Differences:
         else:
             kind = "file"
         bucket[path] = Entry(path=path, kind=kind)
+
+    if unexpected:
+        shown = "; ".join(repr(line) for line in unexpected[:5])
+        raise ScanError(f"unexpected scan output: {shown}")
 
     _mark_ancestors(remote)
     _mark_ancestors(local)
@@ -120,6 +159,63 @@ def parse_itemized(lines: Iterable[str]) -> Differences:
     )
 
 
+def detect_type_conflicts(
+    differences: Differences,
+    probe: Callable[[Sequence[str]], Mapping[str, Optional[str]]],
+) -> Differences:
+    """Remove same-named file/directory conflicts, asking ``probe`` for
+    the remote kind of each untested local-only path."""
+    existing = set(differences.conflicts)
+    local_paths = {entry.path for entry in differences.local_only}
+    candidates = []
+    for entry in differences.local_only:
+        if any(
+            entry.path == conflict or entry.path.startswith(conflict + "/")
+            for conflict in existing
+        ):
+            continue
+        parent = entry.path.rpartition("/")[0]
+        if parent and parent in local_paths:
+            continue
+        candidates.append(entry)
+
+    conflicts = set(existing)
+    if candidates:
+        found = probe([entry.path for entry in candidates])
+        for entry in candidates:
+            remote_kind = found.get(entry.path)
+            if remote_kind is not None and remote_kind != entry.kind:
+                conflicts.add(entry.path)
+
+    if not conflicts:
+        return differences
+
+    conflicts = {
+        conflict
+        for conflict in conflicts
+        if not any(
+            conflict != other and conflict.startswith(other + "/")
+            for other in conflicts
+        )
+    }
+
+    def keep(path: str) -> bool:
+        return not any(
+            path == conflict or path.startswith(conflict + "/")
+            for conflict in conflicts
+        )
+
+    return Differences(
+        remote_only=[
+            entry for entry in differences.remote_only if keep(entry.path)
+        ],
+        local_only=[
+            entry for entry in differences.local_only if keep(entry.path)
+        ],
+        conflicts=sorted(conflicts, key=os.fsencode),
+    )
+
+
 def scan(
     local_root: str,
     spec: HostSpec,
@@ -142,6 +238,15 @@ def scan(
         message = result.stderr.decode(
             "utf-8", "surrogateescape"
         ).strip()
+        lowered = message.lower()
+        if result.returncode == 127 or (
+            "rsync: command not found" in lowered
+            or "rsync: not found" in lowered
+        ):
+            raise ScanError(
+                "rsync is required on both ends: the remote machine could "
+                "not run rsync (" + (message or "exit 127") + ")"
+            )
         raise ScanError(message or "rsync scan failed")
     text = result.stdout.decode("utf-8", "surrogateescape")
     return parse_itemized(text.splitlines())

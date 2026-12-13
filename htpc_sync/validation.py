@@ -1,6 +1,7 @@
 # htpc_sync/validation.py
 from __future__ import annotations
 
+import posixpath
 from typing import Optional
 
 from .model import HostSpec
@@ -78,7 +79,18 @@ def validate_relative_path(path: str, *, allow_root: bool = False) -> str:
 
 
 def absolute_remote_path(remote_root: str, rel: str) -> str:
-    if remote_root == "/":
-        raise ValidationError("remote root '/' is not allowed")
+    root = normalize_remote_root(remote_root)
     validated = validate_relative_path(rel)
-    return remote_root.rstrip("/") + "/" + validated
+    return root + "/" + validated
+
+
+def normalize_remote_root(path: str) -> str:
+    """Return a canonical remote root, refusing the filesystem root."""
+    if not isinstance(path, str) or not path:
+        raise ValidationError("remote root is empty")
+    if not path.startswith("/"):
+        raise ValidationError(f"remote root must be absolute: {path!r}")
+    normalized = posixpath.normpath("/" + path.lstrip("/"))
+    if normalized == "/":
+        raise ValidationError("remote root '/' is not allowed")
+    return normalized

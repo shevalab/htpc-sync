@@ -53,7 +53,10 @@ def copy_commands(
     batch_size: int = 100,
     rsync_path: Optional[str] = None,
 ) -> List[List[str]]:
-    sources = ["./" + entry.path for entry in entries]
+    sources = [
+        "./" + validation.validate_relative_path(entry.path)
+        for entry in entries
+    ]
     commands: List[List[str]] = []
     for batch in _chunks(sources, batch_size):
         argv = ["rsync"]

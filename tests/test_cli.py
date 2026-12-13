@@ -1,6 +1,9 @@
 import pytest
 
+from htpc_sync import cli, remote, selection
 from htpc_sync.cli import main
+from htpc_sync.model import Differences, Entry, HostSpec
+from htpc_sync.remote import SshOptions
 
 
 def test_version_exits_zero(capsys):
@@ -8,11 +11,6 @@ def test_version_exits_zero(capsys):
         main(["--version"])
     assert excinfo.value.code == 0
     assert "htpc-sync 0.1.0" in capsys.readouterr().out
-
-
-from htpc_sync import cli, remote
-from htpc_sync.model import Entry, HostSpec
-from htpc_sync.remote import SshOptions
 
 
 def test_parser_collects_all_options():
@@ -134,3 +132,96 @@ def test_delete_selection_allows_sibling_of_excluded_folder(monkeypatch):
     )
 
     assert selected == [Entry("parent/keep", "file")]
+
+
+def test_dry_run_does_not_create_missing_remote_root(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(cli.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(
+        remote, "expand_remote_root", lambda spec, ssh, runner: spec
+    )
+    monkeypatch.setattr(
+        remote, "remote_root_exists", lambda spec, ssh, runner: False
+    )
+    created = []
+    monkeypatch.setattr(
+        remote,
+        "create_remote_root",
+        lambda spec, ssh, runner: created.append(spec),
+    )
+    monkeypatch.setattr(
+        remote, "close_master", lambda ssh, target, runner: None
+    )
+    monkeypatch.setattr("builtins.input", lambda prompt: "y")
+
+    local = tmp_path / "local"
+    local.mkdir()
+
+    assert (
+        cli.main(["--no-multiplex", "-n", "htpc:/srv", str(local)]) == 0
+    )
+    assert created == []
+    assert "mkdir -p -- /srv" in capsys.readouterr().out
+
+
+def test_remote_root_that_normalizes_to_slash_is_refused(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(cli.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(
+        remote, "expand_remote_root", lambda spec, ssh, runner: spec
+    )
+    monkeypatch.setattr(
+        remote, "close_master", lambda ssh, target, runner: None
+    )
+
+    local = tmp_path / "local"
+    local.mkdir()
+
+    assert cli.main(["--no-multiplex", "htpc://", str(local)]) == 1
+    assert "not allowed" in capsys.readouterr().err
+
+
+def test_delete_confirmation_quit_exits(monkeypatch):
+    monkeypatch.setattr("builtins.input", lambda prompt: "q")
+    with pytest.raises(selection.QuitRequested):
+        cli.execute_delete([Entry("x", "file")], _config([]), runner=None)
+
+
+def test_session_prints_lists_before_conflict_warnings(
+    monkeypatch, capsys
+):
+    differences = Differences(
+        remote_only=[Entry("remote", "file")],
+        local_only=[Entry("local", "file")],
+        conflicts=["conflict"],
+    )
+    monkeypatch.setattr(
+        cli.scan, "scan", lambda *args, **kwargs: differences
+    )
+    monkeypatch.setattr(
+        cli.remote, "probe_remote_types", lambda *args, **kwargs: {}
+    )
+    answers = iter(["", ""])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+
+    assert cli.run_session(_config(["cache"]), runner=None) == 0
+
+    out = capsys.readouterr().out
+    assert (
+        out.index("Excluding")
+        < out.index("Remote-only")
+        < out.index("Warning: skipping type conflict")
+    )
+
+
+def test_copy_dry_run_prints_destination_with_trailing_slash(capsys):
+    config = _config([])
+    config.dry_run = True
+
+    cli.execute_copy(
+        [Entry("a", "file")], config, runner=None, rsync_path=None
+    )
+
+    assert "htpc:/srv/" in capsys.readouterr().out

@@ -4,7 +4,7 @@ import argparse
 import os
 import shutil
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import List, Optional, Sequence
 
 from . import (
@@ -97,7 +97,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 130
     except BrokenPipeError:
         return 0
-    return 0
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -123,15 +122,29 @@ def _run(args: argparse.Namespace) -> int:
     runner = remote.SubprocessRunner()
     try:
         spec = remote.expand_remote_root(spec, ssh, runner)
-        if spec.remote_path == "/":
-            raise AppError("refusing to use '/' as the remote root")
+        try:
+            normalized = validation.normalize_remote_root(spec.remote_path)
+        except validation.ValidationError as exc:
+            raise AppError(str(exc))
+        if normalized != spec.remote_path:
+            spec = replace(spec, remote_path=normalized)
         if not remote.remote_root_exists(spec, ssh, runner):
             answer = input(
                 f"Remote root {spec.remote_path} does not exist. "
                 "Create it? [y/N] "
             )
-            if answer.strip().lower() not in ("y", "yes"):
+            response = answer.strip().lower()
+            if response in ("q", "quit"):
+                raise selection.QuitRequested
+            if response not in ("y", "yes"):
                 raise AppError("remote root does not exist")
+            if args.dry_run:
+                print(
+                    operations.format_command(
+                        remote.create_remote_root_argv(spec, ssh)
+                    )
+                )
+                return 0
             remote.create_remote_root(spec, ssh, runner)
 
         config = Config(
@@ -146,9 +159,11 @@ def _run(args: argparse.Namespace) -> int:
             config, runner, rsync_path=args.rsync_path
         )
     finally:
-        remote.close_master(ssh, spec.target, runner)
-        if control_dir is not None:
-            shutil.rmtree(control_dir, ignore_errors=True)
+        try:
+            remote.close_master(ssh, spec.target, runner)
+        finally:
+            if control_dir is not None:
+                shutil.rmtree(control_dir, ignore_errors=True)
 
 
 def run_session(
@@ -164,14 +179,20 @@ def run_session(
             runner,
             rsync_path=rsync_path,
         )
+        differences = scan.detect_type_conflicts(
+            differences,
+            lambda paths: remote.probe_remote_types(
+                config.spec, paths, config.ssh, runner
+            ),
+        )
         if config.excludes:
             print("Excluding: " + ", ".join(config.excludes))
+        show_differences(differences, config)
         for conflict in differences.conflicts:
             print(
                 f"Warning: skipping type conflict at {conflict!r} "
                 "(file vs directory); resolve it manually."
             )
-        show_differences(differences, config)
         if differences.empty:
             print("In sync.")
             return 0
@@ -288,7 +309,10 @@ def execute_delete(
 
     if not config.assume_yes and not config.dry_run:
         answer = input("Type 'yes' to delete: ")
-        if answer.strip().lower() != "yes":
+        response = answer.strip().lower()
+        if response in ("q", "quit"):
+            raise selection.QuitRequested
+        if response != "yes":
             print("Deletion cancelled.")
             return
 
@@ -329,7 +353,7 @@ def execute_copy(
         print("  " + entry.display())
 
     commands = operations.copy_commands(
-        remote.rsync_destination(config.spec),
+        remote.rsync_destination(config.spec).rstrip("/") + "/",
         config.ssh,
         selected,
         excludes_mod.to_rsync_rules(config.excludes),

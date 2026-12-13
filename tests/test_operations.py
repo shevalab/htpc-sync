@@ -88,6 +88,14 @@ def test_copy_commands_accept_rsync_path():
     assert commands[0][1] == "--rsync-path=/opt/rsync"
 
 
+def test_copy_commands_validate_relative_paths():
+    with pytest.raises(ValidationError):
+        copy_commands(
+            "htpc:/dst", SshOptions(), [Entry("../escape", "file")], []
+        )
+
+
+
 def test_run_commands_passes_cwd_and_capture():
     calls = []
 

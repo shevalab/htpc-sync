@@ -6,7 +6,15 @@ import shlex
 import subprocess
 import tempfile
 from dataclasses import dataclass, replace
-from typing import List, Mapping, Optional, Sequence
+from typing import (
+    Dict,
+    List,
+    Mapping,
+    Optional,
+    Protocol,
+    Sequence,
+    runtime_checkable,
+)
 
 from .model import HostSpec
 
@@ -16,6 +24,18 @@ class CommandResult:
     returncode: int
     stdout: bytes = b""
     stderr: bytes = b""
+
+
+@runtime_checkable
+class CommandRunner(Protocol):
+    def run(
+        self,
+        argv: Sequence[str],
+        cwd: Optional[str] = None,
+        capture: bool = True,
+        env: Optional[Mapping[str, str]] = None,
+    ) -> CommandResult:
+        ...
 
 
 class SubprocessRunner:
@@ -96,8 +116,15 @@ def _decode(data: bytes) -> str:
     return data.decode("utf-8", "surrogateescape")
 
 
+def rsync_target(spec: HostSpec) -> str:
+    host = spec.host
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"{spec.user}@{host}" if spec.user else host
+
+
 def rsync_destination(spec: HostSpec) -> str:
-    return f"{spec.target}:{spec.remote_path}"
+    return f"{rsync_target(spec)}:{spec.remote_path}"
 
 
 def expand_remote_root(
@@ -124,7 +151,7 @@ def expand_remote_root(
 def remote_root_exists(
     spec: HostSpec, ssh: SshOptions, runner
 ) -> bool:
-    command = shlex.join(["test", "-d", "--", spec.remote_path])
+    command = shlex.join(["test", "-d", spec.remote_path])
     result = runner.run(ssh.ssh_argv(spec.target, command))
     if result.returncode == 0:
         return True
@@ -136,16 +163,76 @@ def remote_root_exists(
     )
 
 
+def create_remote_root_argv(
+    spec: HostSpec, ssh: SshOptions
+) -> List[str]:
+    command = shlex.join(["mkdir", "-p", "--", spec.remote_path])
+    return ssh.ssh_argv(spec.target, command)
+
+
 def create_remote_root(
     spec: HostSpec, ssh: SshOptions, runner
 ) -> None:
-    command = shlex.join(["mkdir", "-p", "--", spec.remote_path])
-    result = runner.run(ssh.ssh_argv(spec.target, command))
+    result = runner.run(create_remote_root_argv(spec, ssh))
     if result.returncode != 0:
         raise RemoteError(
             f"could not create remote root {spec.remote_path!r}: "
             + _decode(result.stderr).strip()
         )
+
+
+def _type_probe_script(paths: Sequence[str]) -> str:
+    quoted = " ".join(shlex.quote(path) for path in paths)
+    return (
+        f"for p in {quoted}; do "
+        'if [ -d "$p" ]; then printf d; '
+        'elif [ -e "$p" ] || [ -L "$p" ]; then printf f; '
+        "else printf m; fi; done"
+    )
+
+
+def probe_remote_types(
+    spec: HostSpec,
+    relative_paths: Sequence[str],
+    ssh: SshOptions,
+    runner,
+    batch_size: int = 200,
+) -> Dict[str, Optional[str]]:
+    """Report the remote kind of each path: 'dir', 'file', or None."""
+    from . import validation
+
+    found: Dict[str, Optional[str]] = {}
+    paths = list(relative_paths)
+    if not paths:
+        return found
+    for start in range(0, len(paths), batch_size):
+        chunk = paths[start : start + batch_size]
+        absolute = [
+            validation.absolute_remote_path(spec.remote_path, path)
+            for path in chunk
+        ]
+        result = runner.run(
+            ssh.ssh_argv(spec.target, _type_probe_script(absolute))
+        )
+        if result.returncode != 0:
+            raise RemoteError(
+                "could not inspect remote paths: "
+                + _decode(result.stderr).strip()
+            )
+        kinds = _decode(result.stdout)
+        if len(kinds) != len(chunk):
+            raise RemoteError(
+                "unexpected output while inspecting remote paths"
+            )
+        mapping = {"d": "dir", "f": "file", "m": None}
+        for path, marker in zip(chunk, kinds):
+            if marker not in mapping:
+                raise RemoteError(
+                    f"unexpected output while inspecting remote paths: "
+                    f"{marker!r}"
+                )
+            found[path] = mapping[marker]
+    return found
 
 
 def close_master(
@@ -156,5 +243,5 @@ def close_master(
         return
     try:
         runner.run(argv)
-    except OSError:
+    except Exception:
         pass

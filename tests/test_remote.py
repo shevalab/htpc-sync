@@ -1,12 +1,14 @@
 # tests/test_remote.py
 import os
 import shlex
+import subprocess
 
 import pytest
 
 from htpc_sync.model import HostSpec
 from htpc_sync.remote import (
     CommandResult,
+    CommandRunner,
     RemoteError,
     SshOptions,
     SubprocessRunner,
@@ -14,6 +16,7 @@ from htpc_sync.remote import (
     create_remote_root,
     expand_remote_root,
     make_control_dir,
+    probe_remote_types,
     remote_root_exists,
     rsync_destination,
 )
@@ -114,6 +117,82 @@ def test_rsync_destination_includes_user_and_path():
     )
 
 
+def test_rsync_destination_brackets_ipv6_hosts():
+    assert rsync_destination(HostSpec("::1", None, "/path")) == "[::1]:/path"
+    assert (
+        rsync_destination(HostSpec("::1", "user", "/path"))
+        == "user@[::1]:/path"
+    )
+
+
+def test_probe_remote_types_reports_dir_file_and_missing():
+    runner = FakeRunner([CommandResult(0, b"dfm")])
+    types = probe_remote_types(
+        _spec("/srv"), ["a", "b", "c"], SshOptions(), runner
+    )
+    assert types == {"a": "dir", "b": "file", "c": None}
+    command = runner.calls[0][0][-1]
+    assert command.startswith("for p in ")
+    assert "/srv/a" in command
+
+
+def test_probe_remote_types_runs_in_a_real_shell(tmp_path):
+    (tmp_path / "a dir").mkdir()
+    (tmp_path / "file").write_text("x", encoding="utf-8")
+    os.symlink(tmp_path / "file", tmp_path / "link")
+
+    class ShellRunner:
+        def run(self, argv, cwd=None, capture=True, env=None):
+            completed = subprocess.run(
+                ["sh", "-c", argv[-1]],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            return CommandResult(
+                completed.returncode, completed.stdout, completed.stderr
+            )
+
+    types = probe_remote_types(
+        _spec(str(tmp_path)),
+        ["a dir", "file", "link", "missing"],
+        SshOptions(),
+        ShellRunner(),
+    )
+    assert types == {
+        "a dir": "dir",
+        "file": "file",
+        "link": "file",
+        "missing": None,
+    }
+
+
+def test_probe_remote_types_batches_commands():
+    runner = FakeRunner(
+        [CommandResult(0, b"dm"), CommandResult(0, b"f")]
+    )
+    types = probe_remote_types(
+        _spec("/srv"), ["a", "b", "c"], SshOptions(), runner, batch_size=2
+    )
+    assert types == {"a": "dir", "b": None, "c": "file"}
+    assert len(runner.calls) == 2
+
+
+def test_probe_remote_types_rejects_short_output():
+    runner = FakeRunner([CommandResult(0, b"d")])
+    with pytest.raises(RemoteError, match="unexpected"):
+        probe_remote_types(_spec("/srv"), ["a", "b"], SshOptions(), runner)
+
+
+def test_probe_remote_types_failure_raises():
+    runner = FakeRunner([CommandResult(255, b"", b"connection refused")])
+    with pytest.raises(RemoteError, match="connection refused"):
+        probe_remote_types(_spec("/srv"), ["a"], SshOptions(), runner)
+
+
+def test_subprocess_runner_satisfies_command_runner_protocol():
+    assert isinstance(SubprocessRunner(), CommandRunner)
+
+
 def test_expand_remote_root_queries_home_once():
     runner = FakeRunner([CommandResult(0, b"/home/vadim\n")])
     result = expand_remote_root(_spec("~/media"), SshOptions(), runner)
@@ -144,8 +223,25 @@ def test_expand_remote_root_rejects_non_absolute_home():
 
 def test_remote_root_exists_uses_test_d_and_quotes_path():
     runner = FakeRunner([CommandResult(0)])
-    assert remote_root_exists(_spec("/srv/my media"), SshOptions(), runner) is True
-    assert runner.calls[0][0][-1] == "test -d -- '/srv/my media'"
+    spec = _spec("/srv/my media")
+    assert remote_root_exists(spec, SshOptions(), runner) is True
+    assert runner.calls[0][0][-1] == "test -d '/srv/my media'"
+
+
+def test_remote_root_exists_command_actually_runs(tmp_path):
+    present = tmp_path / "present"
+    present.mkdir()
+    missing = tmp_path / "missing"
+
+    runner = FakeRunner([CommandResult(0)])
+    remote_root_exists(_spec(str(present)), SshOptions(), runner)
+    command = runner.calls[0][0][-1]
+    assert subprocess.run(["sh", "-c", command]).returncode == 0
+
+    runner = FakeRunner([CommandResult(1)])
+    remote_root_exists(_spec(str(missing)), SshOptions(), runner)
+    command = runner.calls[0][0][-1]
+    assert subprocess.run(["sh", "-c", command]).returncode == 1
 
 
 def test_remote_root_missing_returns_false():
@@ -182,3 +278,13 @@ def test_close_master_is_noop_without_control_path():
     runner = FakeRunner([])
     close_master(SshOptions(), "htpc", runner)
     assert runner.calls == []
+
+
+def test_close_master_ignores_runner_errors():
+    ssh = SshOptions(control_path="/tmp/control")
+
+    class FailingRunner:
+        def run(self, argv, cwd=None, capture=True, env=None):
+            raise RuntimeError("control socket already gone")
+
+    close_master(ssh, "htpc", FailingRunner())

@@ -7,13 +7,15 @@ selected local-only items with `rsync` progress. Nothing changes without an
 explicit selection.
 
 Same-named paths count as synced even when their content differs. Folders are
-first-class entries: selecting one operates on its whole tree.
+first-class entries: selecting one operates on its whole tree. Paths with
+spaces or non-ASCII names are supported on both sides.
 
 ## Requirements
 
 - Python 3.9+
 - OpenSSH client on the local machine
-- `rsync` on the local and remote machines (rsync 3.0+ for `--protect-args`)
+- `rsync` on the local and remote machines (rsync 3.0+ for `--protect-args`;
+  `--8-bit-output` keeps Unicode names intact)
 - POSIX `sh` on the remote
 
 Authentication uses your ssh key or ssh-agent. ssh itself prompts for a
@@ -36,7 +38,8 @@ htpc-sync [options] USER@HOST:/REMOTE/PATH LOCAL_PATH
 ```
 
 `USER@` is optional. The remote path must be absolute or start with `~/` (or
-be exactly `~`). The local path must be an existing directory.
+be exactly `~`). The local path must be an existing directory. IPv6 hosts can
+be written in brackets, for example `user@[::1]:/srv/media`.
 
 | Option | Meaning |
 | --- | --- |
@@ -63,16 +66,18 @@ htpc-sync --exclude .git --exclude private/tmp \
 ## A session
 
 1. `htpc-sync` scans with a dry-run `rsync` and prints the two numbered lists.
-   Type conflicts (a file on one side, a directory on the other) are skipped
-   with a warning, together with everything inside them.
+   Type conflicts (a file on one side, a directory on the other) are detected
+   with a small read-only `ssh` probe where rsync cannot reveal them, and are
+   skipped with a warning together with everything inside them.
 2. For **remote-only**, enter numbers such as `1, 3 7` or `all`, or leave the
    prompt blank to skip. Folders are deleted recursively. You must type `yes`
    unless `-y` is given.
 3. For **local-only**, enter numbers or `all`, or leave blank to skip. Folders
    and files are copied with progress; empty directories are created and a
    file inside a missing folder creates its parents.
-4. After an operation the tool rescans and shows the new state. `q` quits.
-   `-n` prints the commands without running them.
+4. After an operation the tool rescans and shows the new state. `q` quits at
+   any prompt. `-n` prints the commands without running them; if the remote
+   root is missing, it prints the `mkdir -p` command instead of creating it.
 
 ## Exclusions
 
@@ -98,11 +103,13 @@ children individually instead, so the excluded folder is never touched.
 
 ## Safety notes
 
-- The scan is a dry run: it never writes to either side.
+- The scan and the type probe are read-only: they never write to either side.
 - Copy runs without `--partial`, so an interrupted transfer leaves no truncated
   destination file that a later scan could mistake for synced.
-- The remote root `/` is refused. Relative paths that escape the root are
-  rejected. Paths are passed as separate arguments with `--` guards.
+- The remote root `/` is refused, as is any root that normalizes to it
+  (`//`, `/.`, `/..`). Relative paths that escape the root are rejected.
+  Commands are argument lists; remote paths are shell-quoted and rsync and
+  mkdir receive `--` guards.
 - SSH connection multiplexing requests a password at most once per run. The
   control socket lives in a private temporary directory and is removed on
   exit, including after Ctrl-C.

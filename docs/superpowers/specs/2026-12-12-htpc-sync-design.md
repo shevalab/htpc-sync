@@ -72,7 +72,7 @@ htpc-sync -n vadim@htpc:/srv/media /mnt/media
 htpc-sync --exclude .git --exclude private/tmp vadim@htpc:/srv/media /mnt/media
 ```
 
-Host-spec parsing: after an optional `user@`, if the host starts with `[`, the host/path separator is `]:`; otherwise it is the first `:`. The host must be non-empty and the path non-empty. This supports `[::1]:/path` and `user@[::1]:/path`.
+Host-spec parsing: after an optional `user@`, if the host starts with `[`, the host/path separator is `]:`; otherwise it is the first `:`. The host must be non-empty and the path non-empty. This supports `[::1]:/path` and `user@[::1]:/path`. An IPv6 host is emitted with brackets in rsync's `HOST:PATH` destination (`[::1]:/path`) while ssh receives the bare address.
 
 `--exclude` may be repeated. Each value is a literal folder path relative to each root; a leading `./` and a trailing `/` are ignored, and absolute paths, `..`, empty values, NUL, and newline are rejected. Matching is anchored: `--exclude cache` hides `<root>/cache` but not `<root>/sub/cache`; use `--exclude sub/cache` for the latter. The same list applies to the local and remote sides. Glob characters in a path are matched literally.
 
@@ -80,8 +80,8 @@ Host-spec parsing: after an optional `user@`, if the host starts with `[`, the h
 
 1. Parse and validate arguments, including `--exclude` values; resolve the local root; verify `ssh` and `rsync` are on `PATH`.
 2. Establish the multiplexed SSH connection (the first command may prompt for a password).
-3. Resolve the remote spec. For `~` / `~/...`, query the remote `$HOME` once and substitute it; require the result to be absolute. Refuse a remote root of `/`.
-4. Verify the remote root exists (`ssh … test -d`). If it is missing, offer to create it with `mkdir -p`, requiring confirmation; abort if declined.
+3. Resolve the remote spec. For `~` / `~/...`, query the remote `$HOME` once and substitute it; require the result to be absolute. Canonicalize the root with `posixpath.normpath` and refuse any root that normalizes to `/`.
+4. Verify the remote root exists (`ssh … test -d`, without a `--`; `test` does not accept one). If it is missing, offer to create it with `mkdir -p`, requiring confirmation; abort if declined. In dry-run, print the `mkdir -p` command and exit 0 without creating anything.
 5. Scan both trees (§7).
 6. Print the active exclusions (if any), the two numbered lists, and any type-conflict warnings (§7.3). Empty lists are shown as such.
 7. If both lists are empty: print `In sync.` and exit 0.
@@ -98,7 +98,7 @@ A scan failure is fatal (exit 1). A failed delete or copy is reported, and the r
 ### 7.1 Scan command
 
 ```
-rsync -an --delete --out-format='%i %n' --protect-args \
+rsync -an --delete --out-format='%i %n' --protect-args --8-bit-output \
   --exclude=<rule> … -e "ssh <options>" -- LOCAL/ HOST:REMOTE/
 ```
 
@@ -106,24 +106,30 @@ rsync -an --delete --out-format='%i %n' --protect-args \
 - `--delete` makes rsync report remote items that are absent locally. It is present only so the dry-run emits `*deleting` lines; the scan is always run with `-n` (`-an` includes it) and never modifies either tree. Real deletion happens only in §8.2, after selection and confirmation.
 - `--out-format='%i %n'` yields the itemized change code and the path.
 - `--protect-args` avoids remote-shell interpretation of paths. It requires rsync 3.0+.
+- `--8-bit-output` keeps non-ASCII filename bytes raw. With `LC_ALL=C`, rsync otherwise escapes high-bit bytes (`café` becomes `caf\#303\#251`), which would make copy and delete target nonexistent paths.
 - Each normalized exclude becomes one anchored rule `/<path>`; the same rules are passed to rsync, which applies them to both the sending and receiving sides. Because `--delete` does not delete excluded items by default, excluded folders are absent from both lists and are protected from deletion.
 - Glob metacharacters (`\`, `*`, `?`, `[`) in an exclude path are backslash-escaped, so the path is matched literally. The leading `/` anchors it to each root.
 - Deletion lines are matched by their `*deleting` prefix; their paths are taken verbatim and the parser is validated against real rsync output, including names with spaces.
 - The same ssh options (port, identity, control socket) are used for every ssh/rsync command.
-- Subprocess output is captured as bytes, split on newlines, and decoded as UTF-8 with `surrogateescape` so unusual filenames round-trip. `LC_ALL=C` is set for the subprocess; sorting uses `os.fsencode` for deterministic order.
+- Subprocess output is captured as bytes, split on newlines, and decoded as UTF-8 with `surrogateescape` so unusual filenames round-trip. `LC_ALL=C` is set for the subprocess together with `--8-bit-output`; sorting uses `os.fsencode` for deterministic order.
 
 ### 7.2 Classification
 
 - A line starting with `*deleting` is a **remote-only** entry.
 - Otherwise the first field is the itemize code. An entry is **local-only** when the code is 11 characters and its last nine characters are all `+` (e.g. `>f+++++++++`, `cd+++++++++`, `cL+++++++++`).
-- All other lines (modified content, attribute changes, totals) are ignored.
+- All other itemized lines (modified content, attribute changes) are ignored. Known rsync summary lines (`sent …`, `total size is …`, `Number of …`) are ignored too. Any other unrecognized line aborts the round with an error that names the offending lines; the parser never guesses.
 - A path ending in `/` denotes a directory; the slash is stripped for storage and display appends it back.
 - As a fallback, a path is also treated as a directory if another entry in the same list starts with `path + "/"` (it is an ancestor). This covers deletion lines whose type marker is unavailable.
 - The root entries `.` and the empty path are never listed.
 
 ### 7.3 Type-conflict handling
 
-If the same normalized path appears in both lists, the path is a file-vs-directory conflict. Such a path, and every path beneath it, is removed from both lists and reported once:
+A file-vs-directory conflict is a path that is a file on one side and a directory on the other. Rsync does not reliably list such a path in both lists: converting a remote file into a local directory reports only the local directory and its children, and converting a remote directory into a local file reports only the deletions. Detection therefore uses two signals:
+
+1. A path that appears in both lists (after ancestor fallback) with different kinds.
+2. For every local-only entry whose parent is not itself local-only (a creation root), one batched, read-only `ssh` probe reports whether the remote counterpart exists and whether it is a directory or a file. A different kind is a conflict. Limiting the probe to creation roots keeps it small and is sufficient: descendants of a path that is missing remotely cannot exist, and descendants of a conflicting path are dropped with it.
+
+A conflicting path, and every path beneath it, is removed from both lists and reported once:
 
 ```
 Warning: skipping type conflict at 'x' (file vs directory); resolve it manually.
@@ -142,7 +148,7 @@ Selections are mapped to entries from the current lists, then pruned: an entry i
 ### 8.2 Deleting remote-only items
 
 - Validation per path: non-empty, not `.`, not absolute, no `..` component, no NUL or newline; the path joined to the remote root must stay under that root and must not equal it. The remote root `/` is refused at startup.
-- The absolute remote path is `remote_root.rstrip('/') + '/' + rel`. Because the remote root `/` is refused, the root never degenerates to an empty string.
+- The absolute remote path is `normalize(remote_root) + '/' + rel`. The remote root is canonicalized with `posixpath.normpath` after `~` expansion; any root that normalizes to `/` (including `//`, `/.`, and `/..`) is refused, so the root never degenerates to an empty string or the filesystem root.
 - Reject the whole selection, without deleting anything, when a selected folder is an ancestor of an excluded path (`excluded.startswith(selected + "/")`). Show which exclusion blocks it and re-prompt; the user can select that folder's individual listed children instead. Excluded items themselves never appear in the list, so they cannot be selected directly.
 - Display the resolved paths and count; folders are marked `(recursive)`. Require typing `yes` unless `-y`.
 - Execute with:
@@ -192,7 +198,7 @@ Key types:
 
 `excludes.py` normalizes the shared list into anchored rsync rules, escapes pattern metacharacters, and answers whether a path contains an excluded descendant (used by delete validation).
 
-`remote.py` exposes a `CommandRunner` seam (`run(argv, cwd=None, capture=True)`), so command construction, quoting, and chunking are unit-testable without a network. `capture=False` streams the child's output to the console for rsync progress. The real implementation uses `subprocess` with argument lists and no shell. `scan.parse_itemized(lines)` is a pure function; `scan.scan(...)` handles the subprocess and decoding around it. `cli.py` stays thin and owns only the user interaction.
+`remote.py` exposes a `CommandRunner` protocol (`run(argv, cwd=None, capture=True, env=None)`), so command construction, quoting, and chunking are unit-testable without a network. `capture=False` streams the child's output to the console for rsync progress. The real implementation uses `subprocess` with argument lists and no shell. `scan.parse_itemized(lines)` is a pure function; `scan.scan(...)` handles the subprocess and decoding around it, and `scan.detect_type_conflicts(...)` applies the remote type probe of §7.3. `cli.py` stays thin and owns only the user interaction.
 
 SSH options are assembled once:
 
@@ -227,18 +233,19 @@ The control socket lives in a `0700` temp directory created per run. `--no-multi
 
 Unit tests (pytest):
 
-- `parse_itemized`: new file, new directory, new symlink, file deletion, directory deletion, attribute-only and modified lines ignored, root `.` ignored, trailing-slash normalization, spaces and Unicode, type-conflict dedupe plus descendant removal.
+- `parse_itemized`: new file, new directory, new symlink, file deletion, directory deletion, attribute-only and modified lines ignored, known summary lines ignored, unknown lines rejected, root `.` ignored, trailing-slash normalization, spaces and Unicode, type-conflict dedupe plus descendant removal.
+- Type-conflict detection: a remote kind that differs from the local kind removes the path and its descendants, creation-root probing, and missing/same-kind paths left alone.
 - Selection parsing: blank, `all`, commas/spaces, `q`, duplicates, invalid token, out-of-range index.
 - Nested pruning: parent+child, siblings, folder selection; separate delete/copy selections.
-- Path validation: rejects `..`, absolute paths, `.`, empty, NUL, newline; accepts spaces and Unicode; rejects the root.
+- Path validation: rejects `..`, absolute paths, `.`, empty, NUL, newline; accepts spaces and Unicode; rejects the root and any root that normalizes to it.
 - Exclude paths: normalize `./` and trailing `/`; reject absolute, `..`, empty, NUL, newline; dedupe and drop nested duplicates; escape rsync metacharacters; detect a selected path that is an ancestor of an exclusion.
-- Host-spec parsing: `user@host:/abs`, `host:/abs`, `[::1]:/path`, `user@[::1]:/path`, `user@host:~/x`, `user@host:~`; rejects a missing colon, empty host, or relative path.
-- Command construction with a fake runner: ssh options, control path, quoting, batching, `--` guards, dry-run formatting, copy working directory, `--relative` source prefix, and the invariant that the scan argv always contains both `-n` and `--delete`.
+- Host-spec parsing: `user@host:/abs`, `host:/abs`, `[::1]:/path`, `user@[::1]:/path`, `user@host:~/x`, `user@host:~`; rejects a missing colon, empty host, or relative path; rsync destinations bracket IPv6 hosts.
+- Command construction with a fake runner: ssh options, control path, quoting, batching, `--` guards, dry-run formatting, copy working directory, `--relative` source prefix, IPv6 rsync destinations, the remote type probe, and the invariant that the scan argv always contains both `-n` and `--delete` (and `--8-bit-output`).
 
 Integration tests (no network, skipped when `rsync` is missing):
 
 - Real `rsync` itemization against temporary source/destination trees, feeding actual output into `parse_itemized`.
-- Full scan logic against a second local directory (no ssh): files, empty directories, nested trees, spaces/Unicode, same-named content differences ignored, type conflicts skipped.
+- Full scan logic against a second local directory (no ssh): files, empty directories, nested trees, spaces/Unicode under `LC_ALL=C` (including a real copy), same-named content differences ignored, and both directions of a real file-vs-directory conflict skipped.
 - Copy via real `rsync` into a temporary destination: selected folder tree intact including empty dirs; file-only selection creates parents.
 - Exclusions: an excluded folder is absent from both lists even when present on only one side; a sibling with the same name elsewhere is still compared; `--delete` does not list or remove excluded remote folders; copying a parent folder skips an excluded subfolder; deleting a parent that contains an excluded folder is refused while a sibling deletes normally.
 - Delete via a local `rm -rf` stand-in rooted at a temporary directory: recursive folder removal, nested pruning, and validation refusing escapes.

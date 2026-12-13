@@ -5,6 +5,7 @@ from htpc_sync.model import HostSpec
 from htpc_sync.validation import (
     ValidationError,
     absolute_remote_path,
+    normalize_remote_root,
     parse_host_spec,
     validate_relative_path,
 )
@@ -81,3 +82,38 @@ def test_absolute_remote_path_joins():
 def test_absolute_remote_path_rejects_slash_root():
     with pytest.raises(ValidationError):
         absolute_remote_path("/", "a")
+
+
+@pytest.mark.parametrize(
+    "path", ["/", "//", "///", "/.", "/..", "/srv/../..", "/srv/./.."]
+)
+def test_absolute_remote_path_rejects_roots_that_normalize_to_slash(path):
+    with pytest.raises(ValidationError):
+        absolute_remote_path(path, "a")
+
+
+def test_normalize_remote_root_returns_canonical_path():
+    assert normalize_remote_root("/srv/media") == "/srv/media"
+    assert normalize_remote_root("/srv/./media") == "/srv/media"
+    assert normalize_remote_root("/srv/music/../media") == "/srv/media"
+    assert normalize_remote_root("//srv/media") == "/srv/media"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "",
+        "relative",
+        "~",
+        "~/media",
+        "/",
+        "//",
+        "///",
+        "/.",
+        "/..",
+        "/srv/../..",
+    ],
+)
+def test_normalize_remote_root_rejects_unsafe_roots(path):
+    with pytest.raises(ValidationError):
+        normalize_remote_root(path)
