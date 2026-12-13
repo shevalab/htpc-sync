@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from htpc_sync.excludes import to_rsync_rules
-from htpc_sync.model import Differences, Entry, HostSpec
+from htpc_sync.model import Differences, Entry, HostSpec, SizeMismatch
 from htpc_sync.remote import CommandResult, SshOptions
 from htpc_sync.scan import (
     ScanError,
@@ -43,7 +43,7 @@ def test_build_scan_argv_is_always_dry_run_with_delete():
         "-a",
         "-n",
         "--delete",
-        "--out-format=%i %n",
+        "--out-format=%i %l %n",
         "--protect-args",
         "--8-bit-output",
     ]
@@ -73,26 +73,27 @@ def test_build_scan_argv_accepts_rsync_path():
 def test_parse_new_file_directory_and_symlink():
     parsed = parse_itemized(
         [
-            ">f+++++++++ a file.txt",
-            "cd+++++++++ newdir/",
-            "cL+++++++++ link",
+            ">f+++++++++ 5 a file.txt",
+            "cd+++++++++ 40 newdir/",
+            "cL+++++++++ 11 link",
         ]
     )
     assert parsed.local_only == [
-        Entry("a file.txt", "file"),
+        Entry("a file.txt", "file", 5),
         Entry("link", "file"),
         Entry("newdir", "dir"),
     ]
     assert parsed.remote_only == []
+    assert parsed.size_mismatches == []
     assert parsed.conflicts == []
 
 
 def test_parse_deletions_and_ancestor_fallback():
     parsed = parse_itemized(
         [
-            "*deleting   sub/y",
-            "*deleting   sub/",
-            "*deleting   old.txt",
+            "*deleting   0 sub/y",
+            "*deleting   0 sub/",
+            "*deleting   0 old.txt",
         ]
     )
     assert parsed.remote_only == [
@@ -101,16 +102,18 @@ def test_parse_deletions_and_ancestor_fallback():
         Entry("sub/y", "file"),
     ]
     assert parsed.local_only == []
+    assert parsed.size_mismatches == []
 
 
-def test_parse_ignores_modified_totals_and_root_entries():
+def test_parse_ignores_time_and_permission_changes():
     parsed = parse_itemized(
         [
-            ">f.st...... changed.txt",
-            ".d..t...... dir/",
+            ">f..t...... 7 changed.txt",
+            ">f...p..... 7 chmod.txt",
+            ".d..t...... 40 dir/",
             "sent 1 bytes  received 2 bytes",
-            "cd+++++++++ ./",
-            ">f+++++++++ .",
+            "cd+++++++++ 0 ./",
+            ">f+++++++++ 0 .",
         ]
     )
     assert parsed == Differences()
@@ -119,23 +122,67 @@ def test_parse_ignores_modified_totals_and_root_entries():
 def test_parse_type_conflict_drops_descendants_and_reports_once():
     parsed = parse_itemized(
         [
-            ">f+++++++++ x",
-            ">f+++++++++ x/child",
-            "cd+++++++++ x/child/deep/",
-            "*deleting   x",
-            "*deleting   x/child",
-            "*deleting   x/child/deep/",
-            ">f+++++++++ y",
+            ">f+++++++++ 1 x",
+            ">f+++++++++ 1 x/child",
+            "cd+++++++++ 40 x/child/deep/",
+            "*deleting   0 x",
+            "*deleting   0 x/child",
+            "*deleting   0 x/child/deep/",
+            ">f+++++++++ 1 y",
         ]
     )
     assert parsed.conflicts == ["x"]
-    assert parsed.local_only == [Entry("y", "file")]
+    assert parsed.local_only == [Entry("y", "file", 1)]
     assert parsed.remote_only == []
+    assert parsed.size_mismatches == []
 
 
 def test_parse_rejects_unrecognized_output():
     with pytest.raises(ScanError, match="unexpected scan output"):
-        parse_itemized([">f+++++++++ ok", "this is not rsync output"])
+        parse_itemized([">f+++++++++ 1 ok", "this is not rsync output"])
+
+
+def test_parse_size_mismatch_records_local_size():
+    parsed = parse_itemized(
+        [
+            ">f.s....... 10 smaller.txt",
+            ">f.st...... 7 both.txt",
+        ]
+    )
+    assert parsed.size_mismatches == [
+        SizeMismatch("both.txt", 7),
+        SizeMismatch("smaller.txt", 10),
+    ]
+    assert parsed.local_only == []
+    assert parsed.remote_only == []
+
+
+def test_parse_zero_length_mismatch_and_deletion_zero():
+    parsed = parse_itemized(
+        [
+            ">f.s....... 0 empty.bin",
+            "*deleting   0 old.bin",
+        ]
+    )
+    assert parsed.size_mismatches == [SizeMismatch("empty.bin", 0)]
+    assert parsed.remote_only == [Entry("old.bin", "file")]
+
+
+def test_parse_hardlink_itemized_line_is_local_only():
+    parsed = parse_itemized(["hf+++++++++ 0 linked"])
+    assert parsed.local_only == [Entry("linked", "file")]
+    assert parsed.size_mismatches == []
+
+
+def test_detect_type_conflicts_preserves_size_mismatches():
+    differences = Differences(
+        local_only=[Entry("x", "dir")],
+        size_mismatches=[SizeMismatch("m.bin", 10)],
+    )
+    result = detect_type_conflicts(differences, lambda paths: {"x": "file"})
+    assert result.conflicts == ["x"]
+    assert result.local_only == []
+    assert result.size_mismatches == [SizeMismatch("m.bin", 10)]
 
 
 def _local_probe(root):
@@ -202,7 +249,7 @@ def test_detect_type_conflicts_probes_only_creation_roots():
 
 def test_scan_decodes_output_and_sets_c_locale():
     runner = FakeRunner(
-        CommandResult(0, "cd+++++++++ café/\n".encode("utf-8"))
+        CommandResult(0, "cd+++++++++ 40 café/\n".encode("utf-8"))
     )
     parsed = scan(
         "/mnt",
@@ -246,7 +293,6 @@ def test_scan_explains_missing_remote_rsync():
         )
 
 
-
 @requires_rsync
 def test_real_rsync_output_round_trips_through_parser(tmp_path):
     src = tmp_path / "src"
@@ -269,9 +315,9 @@ def test_real_rsync_output_round_trips_through_parser(tmp_path):
     parsed = parse_itemized(text.splitlines())
 
     assert parsed.local_only == [
-        Entry("a file.txt", "file"),
+        Entry("a file.txt", "file", 1),
         Entry("café", "dir"),
-        Entry("café/日本.txt", "file"),
+        Entry("café/日本.txt", "file", 1),
         Entry("empty", "dir"),
     ]
     assert parsed.remote_only == [
@@ -279,6 +325,7 @@ def test_real_rsync_output_round_trips_through_parser(tmp_path):
         Entry("old/y", "file"),
         Entry("remote only.txt", "file"),
     ]
+    assert parsed.size_mismatches == []
     assert parsed.conflicts == []
 
 
@@ -309,7 +356,79 @@ def test_real_rsync_excludes_are_anchored_and_apply_to_both_sides(tmp_path):
     assert "cache/local.bin" not in paths
     assert "cache/remote.bin" not in paths
     assert Entry("sub/cache", "dir") in parsed.local_only
-    assert Entry("sub/cache/keep.bin", "file") in parsed.local_only
+    assert Entry("sub/cache/keep.bin", "file", 1) in parsed.local_only
+
+
+@requires_rsync
+def test_real_rsync_different_size_is_a_size_mismatch(tmp_path):
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+    (src / "same.txt").write_text("one", encoding="utf-8")
+    (dst / "same.txt").write_text("much longer content", encoding="utf-8")
+
+    parsed = _scan_local(src, dst)
+
+    assert parsed.local_only == []
+    assert parsed.remote_only == []
+    assert parsed.size_mismatches == [SizeMismatch("same.txt", 3)]
+
+
+@requires_rsync
+def test_real_rsync_remote_larger_file_is_a_size_mismatch(tmp_path):
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+    (src / "f.bin").write_bytes(b"abc")
+    (dst / "f.bin").write_bytes(b"abcdefghij")
+
+    parsed = _scan_local(src, dst)
+
+    assert parsed.size_mismatches == [SizeMismatch("f.bin", 3)]
+
+
+@requires_rsync
+def test_real_rsync_same_size_content_difference_is_ignored(tmp_path):
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+    (src / "same.txt").write_text("one", encoding="utf-8")
+    (dst / "same.txt").write_text("two", encoding="utf-8")
+
+    parsed = _scan_local(src, dst)
+
+    assert parsed == Differences()
+
+
+@requires_rsync
+def test_real_rsync_zero_length_mismatch(tmp_path):
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+    (src / "empty.bin").write_bytes(b"")
+    (dst / "empty.bin").write_bytes(b"x")
+
+    parsed = _scan_local(src, dst)
+
+    assert parsed.size_mismatches == [SizeMismatch("empty.bin", 0)]
+
+
+@requires_rsync
+def test_real_rsync_size_mismatch_with_spaces_and_unicode(tmp_path):
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+    (src / "café file.bin").write_bytes(b"x" * 10)
+    (dst / "café file.bin").write_bytes(b"x" * 3)
+
+    parsed = _scan_local(src, dst)
+
+    assert parsed.size_mismatches == [SizeMismatch("café file.bin", 10)]
 
 
 def _scan_local(src, dst, rules=()):
@@ -335,7 +454,7 @@ def test_real_rsync_unicode_names_survive_c_locale(tmp_path):
     parsed = _scan_local(src, dst)
 
     assert Entry("café", "dir") in parsed.local_only
-    assert Entry("café/日本.txt", "file") in parsed.local_only
+    assert Entry("café/日本.txt", "file", 1) in parsed.local_only
 
 
 @requires_rsync
@@ -392,25 +511,6 @@ def test_real_rsync_type_conflict_local_file_remote_dir(tmp_path):
     assert result.conflicts == ["x"]
     assert result.local_only == []
     assert result.remote_only == []
-
-
-@requires_rsync
-def test_real_rsync_same_named_content_difference_is_ignored(tmp_path):
-    src = tmp_path / "src"
-    dst = tmp_path / "dst"
-    src.mkdir()
-    dst.mkdir()
-    (src / "same.txt").write_text("one", encoding="utf-8")
-    (dst / "same.txt").write_text("much longer content", encoding="utf-8")
-
-    parsed = _scan_local(src, dst)
-
-    assert parsed == Differences()
-
-
-def test_parse_hardlink_itemized_line_is_local_only():
-    parsed = parse_itemized(["hf+++++++++ linked"])
-    assert parsed.local_only == [Entry("linked", "file")]
 
 
 @requires_rsync

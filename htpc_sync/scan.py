@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence
 
-from .model import Differences, Entry, HostSpec
+from .model import Differences, Entry, HostSpec, SizeMismatch
 from .remote import SshOptions, rsync_destination
 
 
@@ -29,7 +29,7 @@ def build_scan_argv(
         "-a",
         "-n",
         "--delete",
-        "--out-format=%i %n",
+        "--out-format=%i %l %n",
         "--protect-args",
         "--8-bit-output",
     ]
@@ -79,6 +79,7 @@ def _looks_itemized(code: str) -> bool:
 def parse_itemized(lines: Iterable[str]) -> Differences:
     remote: Dict[str, Entry] = {}
     local: Dict[str, Entry] = {}
+    mismatches: Dict[str, SizeMismatch] = {}
     unexpected: List[str] = []
 
     for raw in lines:
@@ -96,26 +97,45 @@ def parse_itemized(lines: Iterable[str]) -> Differences:
                 continue
             unexpected.append(line)
             continue
-        raw_path = line[12:]
+        size_text, separator, raw_path = line[12:].partition(" ")
+        if not separator or not size_text.isdecimal():
+            unexpected.append(line)
+            continue
+        size = int(size_text)
         is_deletion = code.startswith("*deleting")
-        if not is_deletion and code[2:11] != "+++++++++":
+        is_new = not is_deletion and code[2:11] == "+++++++++"
+        is_hardlink = code[0] == "h"
+        if not is_deletion and not is_new:
+            if code[1] == "f" and code[3] == "s" and not is_hardlink:
+                path = raw_path.rstrip("/")
+                if path not in ("", "."):
+                    mismatches[path] = SizeMismatch(
+                        path=path, local_size=size
+                    )
             continue
 
-        is_dir = raw_path.endswith("/")
+        is_dir = raw_path.endswith("/") or (
+            not is_deletion and code[1] == "d"
+        )
         path = raw_path.rstrip("/")
         if path in ("", "."):
             continue
 
         if is_deletion:
             bucket = remote
+            entry_size = None
         else:
             bucket = local
-
-        if is_dir or (not is_deletion and code[1] == "d"):
-            kind = "dir"
-        else:
-            kind = "file"
-        bucket[path] = Entry(path=path, kind=kind)
+            entry_size = (
+                size
+                if code[1] == "f" and not is_dir and not is_hardlink
+                else None
+            )
+        bucket[path] = Entry(
+            path=path,
+            kind="dir" if is_dir else "file",
+            size=entry_size,
+        )
 
     if unexpected:
         shown = "; ".join(repr(line) for line in unexpected[:5])
@@ -127,17 +147,16 @@ def parse_itemized(lines: Iterable[str]) -> Differences:
     conflict_paths = sorted(
         set(remote) & set(local), key=os.fsencode
     )
-    all_paths = set(remote) | set(local)
+    all_paths = set(remote) | set(local) | set(mismatches)
     drop = set()
     for conflict in conflict_paths:
         drop.add(conflict)
         prefix = conflict + "/"
-        drop.update(
-            path for path in all_paths if path.startswith(prefix)
-        )
+        drop.update(path for path in all_paths if path.startswith(prefix))
     for path in drop:
         remote.pop(path, None)
         local.pop(path, None)
+        mismatches.pop(path, None)
 
     reported_conflicts = [
         conflict
@@ -154,6 +173,9 @@ def parse_itemized(lines: Iterable[str]) -> Differences:
         ),
         local_only=sorted(
             local.values(), key=lambda entry: os.fsencode(entry.path)
+        ),
+        size_mismatches=sorted(
+            mismatches.values(), key=lambda item: os.fsencode(item.path)
         ),
         conflicts=reported_conflicts,
     )
@@ -211,6 +233,11 @@ def detect_type_conflicts(
         ],
         local_only=[
             entry for entry in differences.local_only if keep(entry.path)
+        ],
+        size_mismatches=[
+            mismatch
+            for mismatch in differences.size_mismatches
+            if keep(mismatch.path)
         ],
         conflicts=sorted(conflicts, key=os.fsencode),
     )
