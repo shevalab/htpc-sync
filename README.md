@@ -1,14 +1,14 @@
 # htpc-sync
 
 `htpc-sync` mirrors one local folder to a remote folder over SSH by presence
-only. It scans both sides, prints two numbered lists (**remote-only** and
-**local-only**), then lets you delete selected remote-only items and copy
-selected local-only items with `rsync` progress. Nothing changes without an
-explicit selection.
+and, for regular files, by size. It scans both sides, prints a **remote-only**
+list and a **Needs copy** list, then lets you delete selected remote-only items
+and copy selected missing or size-different items with `rsync` progress.
+Nothing changes without an explicit selection.
 
-Same-named paths count as synced even when their content differs. Folders are
-first-class entries: selecting one operates on its whole tree. Paths with
-spaces or non-ASCII names are supported on both sides.
+Same-named files count as synced when their sizes match, even when their
+content differs. Folders are first-class entries: selecting one operates on its
+whole tree. Paths with spaces or non-ASCII names are supported on both sides.
 
 ## Requirements
 
@@ -73,13 +73,28 @@ htpc-sync --exclude .git --exclude private/tmp \
    <target>:<path>` takes numbers such as `1, 3 7` or `all`, or a blank line to
    skip. Folders are deleted recursively. You must type `yes` unless `-y` is
    given.
-3. For **local-only**, the prompt `Select local-only numbers to copy to
-   <target>:<path>` takes numbers or `all`, or a blank line to skip. Folders
-   and files are copied with progress; empty directories are created and a
-   file inside a missing folder creates its parents.
+3. For **Needs copy**, the prompt `Select items to copy to <target>:<path>`
+   takes numbers or `all`, or a blank line to skip. Each line shows why it is
+   there: `missing, 4.2 GiB` or `local 4.2 GiB, remote 1.2 GiB (resumable)`.
+   Folders and files are copied with progress; empty directories are created and
+   a file inside a missing folder creates its parents.
 4. After an operation the tool rescans and shows the new state. `q` quits at
    any prompt. `-n` prints the commands without running them; if the remote
    root is missing, it prints the `mkdir -p` command instead of creating it.
+
+## Sizes and interrupted copies
+
+A same-named regular file whose local and remote sizes differ appears in the
+Needs copy list with both sizes. A remote file that is shorter is almost always
+an aborted copy and is marked `(resumable)`. A remote file that is larger is
+marked `(remote larger; copy replaces it)` and is only replaced when you select
+it.
+
+Copies run with `--partial`, so an interrupted transfer keeps the partial file
+at the destination path. The next scan sees it as a size mismatch, and the next
+copy resumes from it using rsync's delta algorithm. Directories, symlinks, and
+hardlinks are not size-compared. Same-size files with different content are
+still treated as synced; use rsync directly if you need checksum comparison.
 
 ## Exclusions
 
@@ -105,9 +120,11 @@ children individually instead, so the excluded folder is never touched.
 
 ## Safety notes
 
-- The scan and the type probe are read-only: they never write to either side.
-- Copy runs without `--partial`, so an interrupted transfer leaves no truncated
-  destination file that a later scan could mistake for synced.
+- The scan, the type probe, and the size probe are read-only: they never write
+  to either side.
+- Copy runs with `--partial`, so an interrupted transfer keeps a partial file at
+  the destination path. The size comparison reports it as a mismatch, so it
+  cannot be mistaken for synced, and the next copy resumes it.
 - The remote root `/` is refused, as is any root that normalizes to it
   (`//`, `/.`, `/..`). Relative paths that escape the root are rejected.
   Commands are argument lists; remote paths are shell-quoted and rsync and
@@ -157,6 +174,12 @@ htpc-sync -n --exclude cache me@htpc:~/htpc-sync-smoke/remote ~/htpc-sync-smoke/
 
 # 3. Real run in the scratch folder: delete remote-only, copy local-only.
 htpc-sync me@htpc:~/htpc-sync-smoke/remote ~/htpc-sync-smoke/local
+
+# 3b. Size mismatch and resume: make the remote copy shorter, then copy it.
+printf 'abcdefghij' > ~/htpc-sync-smoke/local/resume.bin
+ssh me@htpc 'printf abc > ~/htpc-sync-smoke/remote/resume.bin'
+htpc-sync -n me@htpc:~/htpc-sync-smoke/remote ~/htpc-sync-smoke/local
+# Select resume.bin when prompted; a rerun should report it in sync.
 
 # 4. Confirm, then rerun: it should print "In sync."
 htpc-sync -n me@htpc:~/htpc-sync-smoke/remote ~/htpc-sync-smoke/local
