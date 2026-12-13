@@ -559,3 +559,62 @@ def test_real_rsync_type_conflict_local_file_remote_empty_dir(tmp_path):
     assert result.conflicts == ["x"]
     assert result.local_only == []
     assert result.remote_only == []
+
+
+@requires_rsync
+def test_real_rsync_size_mismatch_and_partial_copy_end_to_end(tmp_path):
+    from htpc_sync.operations import copy_commands
+    from htpc_sync.scan import fill_size_mismatches
+
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+
+    content = b"0123456789abcdef" * 1024
+    (src / "complete.bin").write_bytes(b"done")
+    (src / "missing.bin").write_bytes(b"new")
+    (src / "part.bin").write_bytes(content)
+    (src / "larger.bin").write_bytes(b"abc")
+    (dst / "complete.bin").write_bytes(b"done")
+    (dst / "part.bin").write_bytes(content[:5000])
+    (dst / "larger.bin").write_bytes(b"abcdefghij")
+
+    parsed = _scan_local(src, dst)
+    assert [entry.path for entry in parsed.local_only] == ["missing.bin"]
+    assert {m.path for m in parsed.size_mismatches} == {
+        "larger.bin",
+        "part.bin",
+    }
+
+    def local_sizes(paths):
+        found = {}
+        for path in paths:
+            target = dst / path
+            found[path] = target.stat().st_size if target.is_file() else None
+        return found
+
+    filled = fill_size_mismatches(parsed, local_sizes)
+    by_path = {candidate.path: candidate for candidate in filled.copy_candidates}
+    assert set(by_path) == {"larger.bin", "missing.bin", "part.bin"}
+    assert by_path["part.bin"].remote_size == 5000
+    assert by_path["larger.bin"].remote_size == 10
+    assert by_path["missing.bin"].reason == "missing"
+    assert by_path["part.bin"].reason == "size"
+
+    commands = copy_commands(
+        str(dst), SshOptions(), filled.copy_candidates, []
+    )
+    for command in commands:
+        completed = subprocess.run(
+            command,
+            cwd=str(src),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert completed.returncode == 0, completed.stderr
+
+    assert (dst / "missing.bin").read_bytes() == b"new"
+    assert (dst / "part.bin").read_bytes() == content
+    assert (dst / "larger.bin").read_bytes() == b"abc"
+    assert _scan_local(src, dst) == Differences()
