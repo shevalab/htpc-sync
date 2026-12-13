@@ -16,6 +16,7 @@ from htpc_sync.remote import (
     create_remote_root,
     expand_remote_root,
     make_control_dir,
+    probe_remote_sizes,
     probe_remote_types,
     remote_root_exists,
     rsync_destination,
@@ -288,3 +289,82 @@ def test_close_master_ignores_runner_errors():
             raise RuntimeError("control socket already gone")
 
     close_master(ssh, "htpc", FailingRunner())
+
+
+def test_probe_remote_sizes_reports_sizes_and_unknowns():
+    runner = FakeRunner([CommandResult(0, b"12\n?\n0\n")])
+    sizes = probe_remote_sizes(
+        _spec("/srv"), ["a", "b", "c"], SshOptions(), runner
+    )
+    assert sizes == {"a": 12, "b": None, "c": 0}
+    command = runner.calls[0][0][-1]
+    assert command.startswith("for p in ")
+    assert "wc -c" in command
+    assert "/srv/a" in command
+
+
+def test_probe_remote_sizes_runs_in_a_real_shell(tmp_path):
+    (tmp_path / "file").write_bytes(b"hello")
+    (tmp_path / "dir").mkdir()
+    os.symlink(tmp_path / "file", tmp_path / "link")
+
+    class ShellRunner:
+        def run(self, argv, cwd=None, capture=True, env=None):
+            completed = subprocess.run(
+                ["sh", "-c", argv[-1]],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            return CommandResult(
+                completed.returncode, completed.stdout, completed.stderr
+            )
+
+    sizes = probe_remote_sizes(
+        _spec(str(tmp_path)),
+        ["file", "dir", "link", "missing"],
+        SshOptions(),
+        ShellRunner(),
+    )
+    assert sizes == {
+        "file": 5,
+        "dir": None,
+        "link": None,
+        "missing": None,
+    }
+
+
+def test_probe_remote_sizes_batches_commands():
+    runner = FakeRunner(
+        [CommandResult(0, b"1\n2\n"), CommandResult(0, b"3\n")]
+    )
+    sizes = probe_remote_sizes(
+        _spec("/srv"), ["a", "b", "c"], SshOptions(), runner, batch_size=2
+    )
+    assert sizes == {"a": 1, "b": 2, "c": 3}
+    assert len(runner.calls) == 2
+
+
+def test_probe_remote_sizes_rejects_short_output():
+    runner = FakeRunner([CommandResult(0, b"12\n")])
+    with pytest.raises(RemoteError, match="unexpected"):
+        probe_remote_sizes(_spec("/srv"), ["a", "b"], SshOptions(), runner)
+
+
+def test_probe_remote_sizes_rejects_bad_output():
+    runner = FakeRunner([CommandResult(0, b"abc\n")])
+    with pytest.raises(RemoteError, match="unexpected"):
+        probe_remote_sizes(_spec("/srv"), ["a"], SshOptions(), runner)
+
+
+def test_probe_remote_sizes_failure_raises():
+    runner = FakeRunner([CommandResult(255, b"", b"connection refused")])
+    with pytest.raises(RemoteError, match="connection refused"):
+        probe_remote_sizes(_spec("/srv"), ["a"], SshOptions(), runner)
+
+
+def test_probe_remote_sizes_empty_paths_makes_no_call():
+    runner = FakeRunner([])
+    assert probe_remote_sizes(
+        _spec("/srv"), [], SshOptions(), runner
+    ) == {}
+    assert runner.calls == []
