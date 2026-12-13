@@ -18,7 +18,6 @@ from . import (
 )
 from .model import (
     CopyCandidate,
-    Differences,
     Entry,
     HostSpec,
     PathEntry,
@@ -200,7 +199,6 @@ def run_session(
         )
         if config.excludes:
             print("Excluding: " + ", ".join(config.excludes))
-        show_differences(differences, config)
         for conflict in differences.conflicts:
             print(
                 f"Warning: skipping type conflict at {conflict!r} "
@@ -213,6 +211,7 @@ def run_session(
         attempted = False
         candidates = differences.copy_candidates
         if candidates:
+            show_copy_list(candidates)
             selected = prompt_selection(
                 candidates,
                 "items to copy to "
@@ -224,11 +223,10 @@ def run_session(
                 execute_copy(selected, config, runner, rsync_path)
 
         if differences.remote_only:
-            if attempted:
-                show_list(
-                    f"Remote-only ({config.spec.target}:{config.spec.remote_path})",
-                    differences.remote_only,
-                )
+            show_list(
+                f"Remote-only ({config.spec.target}:{config.spec.remote_path})",
+                differences.remote_only,
+            )
             selected = prompt_delete_selection(
                 differences.remote_only, config
             )
@@ -301,16 +299,6 @@ def show_list(title: str, entries: Sequence[Entry]) -> None:
     print()
     print(f"{title}:")
     show_entries(entries)
-
-
-def show_differences(
-    differences: Differences, config: Config
-) -> None:
-    show_copy_list(differences.copy_candidates)
-    show_list(
-        f"Remote-only ({config.spec.target}:{config.spec.remote_path})",
-        differences.remote_only,
-    )
 
 
 def prompt_selection(

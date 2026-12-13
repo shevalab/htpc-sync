@@ -20,7 +20,7 @@ def test_version_exits_zero(capsys):
     with pytest.raises(SystemExit) as excinfo:
         main(["--version"])
     assert excinfo.value.code == 0
-    assert "htpc-sync 0.4.1" in capsys.readouterr().out
+    assert "htpc-sync 0.4.2" in capsys.readouterr().out
 
 
 def test_format_size_boundaries():
@@ -229,7 +229,7 @@ def test_delete_confirmation_quit_exits(monkeypatch):
         cli.execute_delete([Entry("x", "file")], _config([]), runner=None)
 
 
-def test_session_prints_lists_before_conflict_warnings(
+def test_session_prints_conflict_warnings_before_lists(
     monkeypatch, capsys
 ):
     differences = Differences(
@@ -256,8 +256,9 @@ def test_session_prints_lists_before_conflict_warnings(
     out = capsys.readouterr().out
     assert (
         out.index("Excluding")
-        < out.index("Remote-only")
         < out.index("Warning: skipping type conflict")
+        < out.index("Needs copy")
+        < out.index("Remote-only")
     )
 
 
