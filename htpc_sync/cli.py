@@ -16,7 +16,14 @@ from . import (
     selection,
     validation,
 )
-from .model import Differences, Entry, HostSpec
+from .model import (
+    CopyCandidate,
+    Differences,
+    Entry,
+    HostSpec,
+    PathEntry,
+    SizeMismatch,
+)
 from .remote import SshOptions
 
 
@@ -185,6 +192,12 @@ def run_session(
                 config.spec, paths, config.ssh, runner
             ),
         )
+        differences = scan.fill_size_mismatches(
+            differences,
+            lambda paths: remote.probe_remote_sizes(
+                config.spec, paths, config.ssh, runner
+            ),
+        )
         if config.excludes:
             print("Excluding: " + ", ".join(config.excludes))
         show_differences(differences, config)
@@ -206,15 +219,13 @@ def run_session(
                 attempted = True
                 execute_delete(selected, config, runner)
 
-        if differences.local_only:
+        candidates = differences.copy_candidates
+        if candidates:
             if attempted:
-                show_list(
-                    "Local-only (not on remote)",
-                    differences.local_only,
-                )
+                show_copy_list(candidates)
             selected = prompt_selection(
-                differences.local_only,
-                "local-only numbers to copy to "
+                candidates,
+                "items to copy to "
                 f"{config.spec.target}:{config.spec.remote_path}",
             )
             if selected is not None:
@@ -224,6 +235,55 @@ def run_session(
 
         if not attempted or config.dry_run:
             return 0
+
+
+_SIZE_UNITS = ("B", "KiB", "MiB", "GiB", "TiB", "PiB")
+
+
+def format_size(size: Optional[int]) -> str:
+    if size is None or size < 0:
+        return "unknown"
+    value = float(size)
+    unit = _SIZE_UNITS[0]
+    for unit in _SIZE_UNITS:
+        if value < 1024 or unit == _SIZE_UNITS[-1]:
+            break
+        value /= 1024
+    if unit == "B":
+        return f"{int(value)} B"
+    return f"{value:.1f} {unit}"
+
+
+def describe_candidate(candidate: CopyCandidate) -> str:
+    if candidate.kind == "dir":
+        return f"{candidate.display()} — missing"
+    local = format_size(candidate.local_size)
+    if candidate.reason == "missing":
+        return f"{candidate.display()} — missing, {local}"
+    if candidate.remote_size is None:
+        return f"{candidate.display()} — local {local}, remote size unknown"
+    remote = format_size(candidate.remote_size)
+    if candidate.remote_size < (candidate.local_size or 0):
+        return (
+            f"{candidate.display()} — local {local}, remote {remote} "
+            "(resumable)"
+        )
+    if candidate.remote_size > (candidate.local_size or 0):
+        return (
+            f"{candidate.display()} — local {local}, remote {remote} "
+            "(remote larger; copy replaces it)"
+        )
+    return f"{candidate.display()} — local {local}, remote {remote}"
+
+
+def show_copy_list(candidates: Sequence[CopyCandidate]) -> None:
+    print()
+    print("Needs copy (missing on remote or size differs):")
+    if not candidates:
+        print("  (none)")
+        return
+    for index, candidate in enumerate(candidates, 1):
+        print(f"  {index:>3}. {describe_candidate(candidate)}")
 
 
 def show_entries(entries: Sequence[Entry]) -> None:
@@ -247,12 +307,12 @@ def show_differences(
         f"Remote-only ({config.spec.target}:{config.spec.remote_path})",
         differences.remote_only,
     )
-    show_list("Local-only (not on remote)", differences.local_only)
+    show_copy_list(differences.copy_candidates)
 
 
 def prompt_selection(
-    entries: Sequence[Entry], action: str
-) -> Optional[List[Entry]]:
+    entries: Sequence[PathEntry], action: str
+) -> Optional[List[PathEntry]]:
     while True:
         raw = input(
             f"Select {action} "
@@ -350,7 +410,7 @@ def execute_delete(
 
 
 def execute_copy(
-    selected: Sequence[Entry],
+    selected: Sequence[PathEntry],
     config: Config,
     runner,
     rsync_path: Optional[str],

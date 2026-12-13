@@ -3,7 +3,7 @@ import subprocess
 import pytest
 
 from htpc_sync.excludes import to_rsync_rules
-from htpc_sync.model import Entry, HostSpec
+from htpc_sync.model import Entry, HostSpec, PathEntry
 from htpc_sync.operations import (
     copy_commands,
     delete_commands,
@@ -51,7 +51,7 @@ def test_leading_dash_names_stay_operands():
     assert copies[0][-2] == "./-rf"
 
 
-def test_copy_commands_use_relative_sources_excludes_and_no_partial():
+def test_copy_commands_use_relative_sources_excludes_and_partial():
     entries = [Entry("dir", "dir"), Entry("a file", "file")]
     commands = copy_commands(
         "vadim@htpc:/srv/media",
@@ -61,9 +61,10 @@ def test_copy_commands_use_relative_sources_excludes_and_no_partial():
         batch_size=1,
     )
     assert len(commands) == 2
-    assert commands[0][:7] == [
+    assert commands[0][:8] == [
         "rsync",
         "-a",
+        "--partial",
         "--progress",
         "--human-readable",
         "--relative",
@@ -74,7 +75,32 @@ def test_copy_commands_use_relative_sources_excludes_and_no_partial():
     assert commands[0][-3] == "--"
     assert commands[1][-2:] == ["./a file", "vadim@htpc:/srv/media"]
     for command in commands:
-        assert not any("--partial" in part for part in command)
+        assert command.count("--partial") == 1
+
+
+def test_copy_commands_complete_a_partial_file(tmp_path):
+    local = tmp_path / "local"
+    destination = tmp_path / "dest"
+    local.mkdir()
+    destination.mkdir()
+    content = "0123456789abcdef" * 4096
+    (local / "big.bin").write_text(content, encoding="ascii")
+    (destination / "big.bin").write_text(content[:10000], encoding="ascii")
+
+    commands = copy_commands(
+        str(destination),
+        SshOptions(),
+        [Entry("big.bin", "file", len(content))],
+        [],
+    )
+    completed = subprocess.run(
+        commands[0],
+        cwd=str(local),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert (destination / "big.bin").read_text(encoding="ascii") == content
 
 
 def test_copy_commands_accept_rsync_path():

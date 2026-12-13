@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "htpc-sync"
-version = "0.3.0"
-description = "Manual presence-based folder sync over SSH"
+version = "0.4.0"
+description = "Manual folder mirroring over SSH with presence and size checks"
 requires-python = ">=3.9"
 dependencies = []
 

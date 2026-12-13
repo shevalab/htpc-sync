@@ -4,7 +4,7 @@ import shlex
 from typing import Iterable, Iterator, List, Optional, Sequence
 
 from . import validation
-from .model import Entry, HostSpec
+from .model import Entry, HostSpec, PathEntry
 from .remote import CommandResult, SshOptions
 
 
@@ -48,7 +48,7 @@ def delete_commands(
 def copy_commands(
     destination: str,
     ssh: SshOptions,
-    entries: Sequence[Entry],
+    entries: Sequence[PathEntry],
     exclude_rules: Sequence[str],
     batch_size: int = 100,
     rsync_path: Optional[str] = None,
@@ -64,6 +64,7 @@ def copy_commands(
             argv.append(f"--rsync-path={rsync_path}")
         argv += [
             "-a",
+            "--partial",
             "--progress",
             "--human-readable",
             "--relative",

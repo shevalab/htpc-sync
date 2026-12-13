@@ -1,8 +1,18 @@
 import pytest
 
 from htpc_sync import cli, remote, selection
-from htpc_sync.cli import main
-from htpc_sync.model import Differences, Entry, HostSpec
+from htpc_sync.cli import (
+    describe_candidate,
+    format_size,
+    main,
+)
+from htpc_sync.model import (
+    CopyCandidate,
+    Differences,
+    Entry,
+    HostSpec,
+    SizeMismatch,
+)
 from htpc_sync.remote import SshOptions
 
 
@@ -10,7 +20,37 @@ def test_version_exits_zero(capsys):
     with pytest.raises(SystemExit) as excinfo:
         main(["--version"])
     assert excinfo.value.code == 0
-    assert "htpc-sync 0.1.0" in capsys.readouterr().out
+    assert "htpc-sync 0.4.0" in capsys.readouterr().out
+
+
+def test_format_size_boundaries():
+    assert format_size(None) == "unknown"
+    assert format_size(0) == "0 B"
+    assert format_size(1023) == "1023 B"
+    assert format_size(1024) == "1.0 KiB"
+    assert format_size(1536) == "1.5 KiB"
+    assert format_size(1024 ** 3) == "1.0 GiB"
+
+
+def test_describe_candidate_labels():
+    assert describe_candidate(
+        CopyCandidate("dir", "dir", None, None, "missing")
+    ) == "dir/ — missing"
+    assert describe_candidate(
+        CopyCandidate("new.bin", "file", 1024, None, "missing")
+    ) == "new.bin — missing, 1.0 KiB"
+    assert describe_candidate(
+        CopyCandidate("part.bin", "file", 1024, 512, "size")
+    ) == "part.bin — local 1.0 KiB, remote 512 B (resumable)"
+    assert describe_candidate(
+        CopyCandidate("big.bin", "file", 1024, 2048, "size")
+    ) == (
+        "big.bin — local 1.0 KiB, remote 2.0 KiB "
+        "(remote larger; copy replaces it)"
+    )
+    assert describe_candidate(
+        CopyCandidate("lost.bin", "file", 1024, None, "size")
+    ) == "lost.bin — local 1.0 KiB, remote size unknown"
 
 
 def test_parser_collects_all_options():
@@ -203,6 +243,11 @@ def test_session_prints_lists_before_conflict_warnings(
     monkeypatch.setattr(
         cli.remote, "probe_remote_types", lambda *args, **kwargs: {}
     )
+    monkeypatch.setattr(
+        cli.remote,
+        "probe_remote_sizes",
+        lambda *args, **kwargs: {},
+    )
     answers = iter(["", ""])
     monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
 
@@ -244,6 +289,33 @@ def test_session_delete_prompt_names_operation_and_target(
     assert "htpc:/srv" in prompts[0]
 
 
+def test_session_prints_unified_copy_list(monkeypatch, capsys):
+    differences = Differences(
+        local_only=[Entry("new.bin", "file", 10)],
+        size_mismatches=[SizeMismatch("part.bin", 10)],
+    )
+    monkeypatch.setattr(
+        cli.scan, "scan", lambda *args, **kwargs: differences
+    )
+    monkeypatch.setattr(
+        cli.remote, "probe_remote_types", lambda *args, **kwargs: {}
+    )
+    monkeypatch.setattr(
+        cli.remote,
+        "probe_remote_sizes",
+        lambda *args, **kwargs: {"part.bin": 3},
+    )
+    answers = iter(["", ""])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+
+    assert cli.run_session(_config([]), runner=None) == 0
+
+    out = capsys.readouterr().out
+    assert "Needs copy (missing on remote or size differs):" in out
+    assert "new.bin — missing, 10 B" in out
+    assert "part.bin — local 10 B, remote 3 B (resumable)" in out
+
+
 def test_session_copy_prompt_names_operation_and_target(
     monkeypatch,
 ):
@@ -258,6 +330,11 @@ def test_session_copy_prompt_names_operation_and_target(
     monkeypatch.setattr(
         cli.remote, "probe_remote_types", lambda *args, **kwargs: {}
     )
+    monkeypatch.setattr(
+        cli.remote,
+        "probe_remote_sizes",
+        lambda *args, **kwargs: {},
+    )
     prompts = []
 
     def answer(prompt):
@@ -267,9 +344,23 @@ def test_session_copy_prompt_names_operation_and_target(
     monkeypatch.setattr("builtins.input", answer)
 
     assert cli.run_session(_config([]), runner=None) == 0
-    assert "local-only" in prompts[0]
+    assert "items to copy" in prompts[0]
     assert "copy" in prompts[0]
     assert "htpc:/srv" in prompts[0]
+
+
+def test_copy_dry_run_prints_partial(capsys):
+    config = _config([])
+    config.dry_run = True
+
+    cli.execute_copy(
+        [CopyCandidate("a", "file", 1, None, "missing")],
+        config,
+        runner=None,
+        rsync_path=None,
+    )
+
+    assert "--partial" in capsys.readouterr().out
 
 
 def test_copy_dry_run_prints_destination_with_trailing_slash(capsys):
@@ -277,7 +368,10 @@ def test_copy_dry_run_prints_destination_with_trailing_slash(capsys):
     config.dry_run = True
 
     cli.execute_copy(
-        [Entry("a", "file")], config, runner=None, rsync_path=None
+        [CopyCandidate("a", "file", 1, None, "missing")],
+        config,
+        runner=None,
+        rsync_path=None,
     )
 
     assert "htpc:/srv/" in capsys.readouterr().out

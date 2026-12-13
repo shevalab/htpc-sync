@@ -235,6 +235,68 @@ def probe_remote_types(
     return found
 
 
+def _size_probe_script(paths: Sequence[str]) -> str:
+    quoted = " ".join(shlex.quote(path) for path in paths)
+    return (
+        f"for p in {quoted}; do "
+        'if [ -f "$p" ] && [ ! -L "$p" ]; then '
+        's=$(wc -c < "$p" 2>/dev/null) || s="?"; '
+        'printf "%s\\n" "$s"; '
+        'else printf "?\\n"; fi; done'
+    )
+
+
+def probe_remote_sizes(
+    spec: HostSpec,
+    relative_paths: Sequence[str],
+    ssh: SshOptions,
+    runner,
+    batch_size: int = 200,
+) -> Dict[str, Optional[int]]:
+    """Report the remote byte size of each regular-file path.
+
+    A missing, unreadable, directory, or symlink path maps to ``None``.
+    A real empty file maps to ``0``.
+    """
+    from . import validation
+
+    found: Dict[str, Optional[int]] = {}
+    paths = list(relative_paths)
+    if not paths:
+        return found
+    for start in range(0, len(paths), batch_size):
+        chunk = paths[start : start + batch_size]
+        absolute = [
+            validation.absolute_remote_path(spec.remote_path, path)
+            for path in chunk
+        ]
+        result = runner.run(
+            ssh.ssh_argv(spec.target, _size_probe_script(absolute))
+        )
+        if result.returncode != 0:
+            raise RemoteError(
+                "could not inspect remote file sizes: "
+                + _decode(result.stderr).strip()
+            )
+        lines = _decode(result.stdout).splitlines()
+        if len(lines) != len(chunk):
+            raise RemoteError(
+                "unexpected output while inspecting remote file sizes"
+            )
+        for path, line in zip(chunk, lines):
+            text = line.strip()
+            if text == "?":
+                found[path] = None
+            elif text.isdecimal():
+                found[path] = int(text)
+            else:
+                raise RemoteError(
+                    "unexpected output while inspecting remote file sizes: "
+                    f"{text!r}"
+                )
+    return found
+
+
 def close_master(
     ssh: SshOptions, target: str, runner
 ) -> None:

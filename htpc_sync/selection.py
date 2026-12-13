@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from typing import List, Optional, Sequence
 
-from .model import Entry
+from .model import PathEntry
 
 _TOKEN_SPLIT = re.compile(r"[,\s]+")
 
@@ -47,12 +47,12 @@ def parse_selection(text: str, count: int) -> Optional[List[int]]:
 
 
 def select_entries(
-    entries: Sequence[Entry], numbers: Sequence[int]
-) -> List[Entry]:
+    entries: Sequence[PathEntry], numbers: Sequence[int]
+) -> List[PathEntry]:
     return [entries[number - 1] for number in numbers]
 
 
-def prune_nested(entries: Sequence[Entry]) -> List[Entry]:
+def prune_nested(entries: Sequence[PathEntry]) -> List[PathEntry]:
     directory_paths = {
         entry.path for entry in entries if entry.kind == "dir"
     }
