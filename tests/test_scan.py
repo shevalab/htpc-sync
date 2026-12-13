@@ -12,6 +12,7 @@ from htpc_sync.scan import (
     ScanError,
     build_scan_argv,
     detect_type_conflicts,
+    fill_size_mismatches,
     parse_itemized,
     scan,
 )
@@ -183,6 +184,37 @@ def test_detect_type_conflicts_preserves_size_mismatches():
     assert result.conflicts == ["x"]
     assert result.local_only == []
     assert result.size_mismatches == [SizeMismatch("m.bin", 10)]
+
+
+def test_fill_size_mismatches_sets_remote_sizes():
+    differences = Differences(
+        local_only=[Entry("keep", "file", 1)],
+        size_mismatches=[SizeMismatch("a", 10), SizeMismatch("b", 20)],
+    )
+    calls = []
+
+    def probe(paths):
+        calls.append(list(paths))
+        return {"a": 5}
+
+    result = fill_size_mismatches(differences, probe)
+
+    assert result is not differences
+    assert result.local_only == [Entry("keep", "file", 1)]
+    assert result.size_mismatches == [
+        SizeMismatch("a", 10, 5),
+        SizeMismatch("b", 20),
+    ]
+    assert calls == [["a", "b"]]
+
+
+def test_fill_size_mismatches_does_not_probe_without_mismatches():
+    differences = Differences(local_only=[Entry("x", "file", 1)])
+
+    def probe(paths):
+        raise AssertionError("probe must not run")
+
+    assert fill_size_mismatches(differences, probe) is differences
 
 
 def _local_probe(root):

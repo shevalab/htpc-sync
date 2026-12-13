@@ -243,6 +243,30 @@ def detect_type_conflicts(
     )
 
 
+def fill_size_mismatches(
+    differences: Differences,
+    probe: Callable[[Sequence[str]], Mapping[str, Optional[int]]],
+) -> Differences:
+    """Fill remote sizes for size mismatches, probing only when needed."""
+    if not differences.size_mismatches:
+        return differences
+    paths = [mismatch.path for mismatch in differences.size_mismatches]
+    sizes = probe(paths)
+    return Differences(
+        remote_only=differences.remote_only,
+        local_only=differences.local_only,
+        size_mismatches=[
+            SizeMismatch(
+                path=mismatch.path,
+                local_size=mismatch.local_size,
+                remote_size=sizes.get(mismatch.path),
+            )
+            for mismatch in differences.size_mismatches
+        ],
+        conflicts=differences.conflicts,
+    )
+
+
 def scan(
     local_root: str,
     spec: HostSpec,
