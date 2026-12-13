@@ -212,7 +212,11 @@ def run_session(
                     "Local-only (not on remote)",
                     differences.local_only,
                 )
-            selected = prompt_selection(differences.local_only)
+            selected = prompt_selection(
+                differences.local_only,
+                "local-only numbers to copy to "
+                f"{config.spec.target}:{config.spec.remote_path}",
+            )
             if selected is not None:
                 attempted = True
                 selected = selection.prune_nested(selected)
@@ -246,11 +250,13 @@ def show_differences(
     show_list("Local-only (not on remote)", differences.local_only)
 
 
-def prompt_selection(entries: Sequence[Entry]) -> Optional[List[Entry]]:
+def prompt_selection(
+    entries: Sequence[Entry], action: str
+) -> Optional[List[Entry]]:
     while True:
         raw = input(
-            "Select numbers (comma/space separated), 'all', "
-            "blank to skip, q to quit: "
+            f"Select {action} "
+            "(comma/space separated), 'all', blank to skip, q to quit: "
         )
         try:
             numbers = selection.parse_selection(raw, len(entries))
@@ -266,7 +272,11 @@ def prompt_delete_selection(
     entries: Sequence[Entry], config: Config
 ) -> Optional[List[Entry]]:
     while True:
-        selected = prompt_selection(entries)
+        selected = prompt_selection(
+            entries,
+            "remote-only numbers to delete from "
+            f"{config.spec.target}:{config.spec.remote_path}",
+        )
         if selected is None:
             return None
         selected = selection.prune_nested(selected)

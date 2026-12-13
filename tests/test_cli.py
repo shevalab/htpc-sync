@@ -216,6 +216,62 @@ def test_session_prints_lists_before_conflict_warnings(
     )
 
 
+def test_session_delete_prompt_names_operation_and_target(
+    monkeypatch,
+):
+    differences = Differences(
+        remote_only=[Entry("remote", "file")],
+        local_only=[],
+        conflicts=[],
+    )
+    monkeypatch.setattr(
+        cli.scan, "scan", lambda *args, **kwargs: differences
+    )
+    monkeypatch.setattr(
+        cli.remote, "probe_remote_types", lambda *args, **kwargs: {}
+    )
+    prompts = []
+
+    def answer(prompt):
+        prompts.append(prompt)
+        return ""
+
+    monkeypatch.setattr("builtins.input", answer)
+
+    assert cli.run_session(_config([]), runner=None) == 0
+    assert "remote-only" in prompts[0]
+    assert "delete" in prompts[0]
+    assert "htpc:/srv" in prompts[0]
+
+
+def test_session_copy_prompt_names_operation_and_target(
+    monkeypatch,
+):
+    differences = Differences(
+        remote_only=[],
+        local_only=[Entry("local", "file")],
+        conflicts=[],
+    )
+    monkeypatch.setattr(
+        cli.scan, "scan", lambda *args, **kwargs: differences
+    )
+    monkeypatch.setattr(
+        cli.remote, "probe_remote_types", lambda *args, **kwargs: {}
+    )
+    prompts = []
+
+    def answer(prompt):
+        prompts.append(prompt)
+        return ""
+
+    monkeypatch.setattr("builtins.input", answer)
+
+    assert cli.run_session(_config([]), runner=None) == 0
+    assert "local-only" in prompts[0]
+    assert "copy" in prompts[0]
+    assert "htpc:/srv" in prompts[0]
+
+
 def test_copy_dry_run_prints_destination_with_trailing_slash(capsys):
     config = _config([])
     config.dry_run = True

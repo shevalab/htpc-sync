@@ -69,10 +69,12 @@ htpc-sync --exclude .git --exclude private/tmp \
    Type conflicts (a file on one side, a directory on the other) are detected
    with a small read-only `ssh` probe where rsync cannot reveal them, and are
    skipped with a warning together with everything inside them.
-2. For **remote-only**, enter numbers such as `1, 3 7` or `all`, or leave the
-   prompt blank to skip. Folders are deleted recursively. You must type `yes`
-   unless `-y` is given.
-3. For **local-only**, enter numbers or `all`, or leave blank to skip. Folders
+2. For **remote-only**, the prompt `Select remote-only numbers to delete from
+   <target>:<path>` takes numbers such as `1, 3 7` or `all`, or a blank line to
+   skip. Folders are deleted recursively. You must type `yes` unless `-y` is
+   given.
+3. For **local-only**, the prompt `Select local-only numbers to copy to
+   <target>:<path>` takes numbers or `all`, or a blank line to skip. Folders
    and files are copied with progress; empty directories are created and a
    file inside a missing folder creates its parents.
 4. After an operation the tool rescans and shows the new state. `q` quits at
