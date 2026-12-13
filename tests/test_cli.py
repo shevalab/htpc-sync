@@ -20,7 +20,7 @@ def test_version_exits_zero(capsys):
     with pytest.raises(SystemExit) as excinfo:
         main(["--version"])
     assert excinfo.value.code == 0
-    assert "htpc-sync 0.4.0" in capsys.readouterr().out
+    assert "htpc-sync 0.4.1" in capsys.readouterr().out
 
 
 def test_format_size_boundaries():

@@ -211,18 +211,8 @@ def run_session(
             return 0
 
         attempted = False
-        if differences.remote_only:
-            selected = prompt_delete_selection(
-                differences.remote_only, config
-            )
-            if selected is not None:
-                attempted = True
-                execute_delete(selected, config, runner)
-
         candidates = differences.copy_candidates
         if candidates:
-            if attempted:
-                show_copy_list(candidates)
             selected = prompt_selection(
                 candidates,
                 "items to copy to "
@@ -232,6 +222,19 @@ def run_session(
                 attempted = True
                 selected = selection.prune_nested(selected)
                 execute_copy(selected, config, runner, rsync_path)
+
+        if differences.remote_only:
+            if attempted:
+                show_list(
+                    f"Remote-only ({config.spec.target}:{config.spec.remote_path})",
+                    differences.remote_only,
+                )
+            selected = prompt_delete_selection(
+                differences.remote_only, config
+            )
+            if selected is not None:
+                attempted = True
+                execute_delete(selected, config, runner)
 
         if not attempted or config.dry_run:
             return 0
@@ -303,11 +306,11 @@ def show_list(title: str, entries: Sequence[Entry]) -> None:
 def show_differences(
     differences: Differences, config: Config
 ) -> None:
+    show_copy_list(differences.copy_candidates)
     show_list(
         f"Remote-only ({config.spec.target}:{config.spec.remote_path})",
         differences.remote_only,
     )
-    show_copy_list(differences.copy_candidates)
 
 
 def prompt_selection(
